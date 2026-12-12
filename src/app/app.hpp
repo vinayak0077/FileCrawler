@@ -1,0 +1,121 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "core/file_entry.hpp"
+#include "core/file_op.hpp"
+#include "core/listing.hpp"
+#include "core/op_job.hpp"
+#include "core/path.hpp"
+#include "core/result.hpp"
+#include "core/search.hpp"
+#include "core/tab.hpp"
+#include "platform/mft_search.hpp"
+#include "ui/main_window.hpp"
+#include "ui/progress_dialog.hpp"
+#include "ui/theme.hpp"
+
+namespace fc::app {
+
+class App {
+public:
+    App() = default;
+    ~App();
+
+    App(const App&) = delete;
+    App& operator=(const App&) = delete;
+
+    Result<void> start(HINSTANCE instance, int showCommand);
+    int run();
+    void navigateTo(Path path);
+    void setTheme(const ui::Theme& theme); // applies only; toggleTheme() also saves
+
+private:
+    struct RunningOp {
+        FileOp op;
+        OpJob job;
+    };
+
+    // Asynchronous. onLoaded / onFailed run on the UI thread, only if the load is still the latest.
+    void loadFolder(const Path& path, std::function<void()> onLoaded = {},
+                    std::function<void()> onFailed = {});
+    void finishLoad(size_t id, LPARAM data);
+    void cancelLoad();
+    void clearLoadingState();
+    void refreshFolder();
+    void reloadIfStale();
+    void showListing(Tab& tab);
+    static void CALLBACK loadingTimer(HWND hwnd, UINT message, UINT_PTR id, DWORD time);
+    void goBack();
+    void goForward();
+    void goUp();
+    void openEntry(const FileEntry& entry);
+    void showError(const std::wstring& message, unsigned long win32 = 0);
+    void updateNavigationState();
+    void updateCommandState();
+    void toggleTheme();
+
+    void newTab(Path path);
+    void closeTab(size_t index);
+    void selectTab(size_t index);
+    void nextTab();
+    void saveActiveSort();
+    void showActiveTab();
+    void finishNavigation();
+    void refreshTabStrip();
+
+    void copySelection(bool cut);
+    void paste();
+    void deleteSelection();
+    void renameSelection();
+    void newFolder();
+    void runOperation(FileOp op, const wchar_t* text);
+    void finishOperation();
+    void dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination);
+
+    void startSearch(const std::wstring& query);
+    void addSearchHits(size_t id, std::vector<FileEntry>* hits);
+    void endSearch();
+    void cancelSearch();
+    void stopSearchWorker();
+    std::unique_ptr<SearchEngine> makeSearchEngine(const Path& root);
+    std::shared_ptr<platform::MftIndexSlot> indexSlot(wchar_t drive);
+    void buildIndex();
+    void finishIndexBuild(WPARAM count, LPARAM failure);
+    void mapProject(); // runs Project Crawler on the current folder
+    void finishProjectMap(LPARAM data);
+
+    ui::MainWindow window_;
+    ui::ProgressDialog progress_;
+    TabSet tabs_;
+    HACCEL accelerators_ = nullptr;
+    HACCEL fileAccelerators_ = nullptr; // only translated while the file list has focus
+    std::vector<Path> clipboard_;
+    bool clipboardIsCut_ = false;
+    std::unique_ptr<RunningOp> running_;
+    std::thread worker_;
+    std::unique_ptr<SearchEngine> searchEngine_;
+    std::thread searchWorker_;
+    Listing searchResults_;
+    size_t searchId_ = 0;
+    size_t loadId_ = 0;
+    bool navigating_ = false; // a pending load that will change the history
+    std::function<void()> onLoaded_;
+    std::function<void()> onLoadFailed_;
+    bool searchActive_ = false;
+    bool isDark_ = true;
+    std::map<wchar_t, std::shared_ptr<platform::MftIndexSlot>> indexSlots_;
+    std::thread indexWorker_;
+    bool indexBuilding_ = false;
+    bool mapping_ = false;
+};
+
+} // namespace fc::app

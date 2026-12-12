@@ -1,0 +1,154 @@
+#pragma once
+
+#include <windows.h>
+#include <commctrl.h>
+
+#include <functional>
+#include <map>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "core/file_entry.hpp"
+#include "core/listing.hpp"
+#include "core/path.hpp"
+#include "core/result.hpp"
+#include "core/sort.hpp"
+#include "core/thumbnail_cache.hpp"
+#include "platform/drop_target.hpp"
+#include "ui/theme.hpp"
+#include "ui/thumb_worker.hpp"
+
+namespace fc::ui {
+
+// Pending: the rows still belong to the previous folder, so they are read-only.
+// Loading: the rows are hidden behind a "Loading..." message.
+enum class LoadState { Idle, Pending, Loading };
+
+// Explorer's views, in menu and Ctrl+Shift+1..6 order.
+enum class ViewMode { ExtraLarge, Large, Medium, Small, List, Details };
+
+class FileList {
+public:
+    FileList() = default;
+    FileList(const FileList&) = delete;
+    FileList& operator=(const FileList&) = delete;
+
+    Result<void> create(HWND parent, HINSTANCE instance);
+    HWND handle() const { return hwnd_; }
+    void setBounds(const RECT& bounds);
+    void setTheme(const Theme& theme);
+    void setViewMode(ViewMode mode);
+    ViewMode viewMode() const { return mode_; }
+
+    void setListing(const Listing& listing);
+    SortSpec sortSpec() const { return sortSpec_; }
+    // Updates the header arrows; rows are sorted by this spec on the next setListing().
+    void setSortSpec(SortSpec spec);
+    // Sorts the rows now, the same way a header click does.
+    void applySort(SortSpec spec);
+    int selectedCount() const
+    {
+        return loadState_ == LoadState::Idle ? static_cast<int>(ListView_GetSelectedCount(hwnd_)) : 0;
+    }
+    // While not Idle the rows cannot be opened, dragged or dropped on, and report no selection.
+    // setListing() returns to Idle.
+    void setLoadState(LoadState state);
+    LoadState loadState() const { return loadState_; }
+    // The user re-sorted (header click or applySort).
+    std::function<void(SortSpec)> onSortChanged;
+
+    std::vector<int> selectedIndices() const;
+    std::vector<Path> selectedPaths() const;
+
+    const Path& folder() const { return folder_; }
+    int topIndex() const { return ListView_GetTopIndex(hwnd_); }
+    std::wstring selectedName() const; // focused selected row, or empty
+    // Scrolls to topIndex, then selects and reveals selectedName if it still exists.
+    void restoreView(int topIndex, std::wstring_view selectedName);
+
+    // The parent forwards WM_NOTIFY here when hwndFrom == handle(). Returns true if handled.
+    bool handleNotify(NMHDR* header, LRESULT& result);
+    // The parent calls this on WM_FC_THUMB_READY.
+    void onThumbnailsReady();
+
+    std::function<void(const FileEntry&)> onActivate;
+    std::function<void()> onUp;
+    // Files dropped on the list. destination is the folder row under the cursor, or the current folder.
+    std::function<void(std::vector<Path>, DWORD effect, const Path& destination)> onDropFiles;
+    // A drag that started here has ended. effect is DROPEFFECT_NONE if it was cancelled.
+    std::function<void(DWORD effect)> onDragFinished;
+    // The only selected entry, or nullptr when none or several are selected. Valid during the call only.
+    std::function<void(const FileEntry*)> onSelectionChanged;
+    // F3 pressed in the list.
+    std::function<void()> onTogglePreview;
+    // Middle-click on a folder row. Valid during the call only.
+    std::function<void(const FileEntry&)> onOpenInNewTab;
+    // Mouse side buttons (XBUTTON1 / XBUTTON2).
+    std::function<void()> onBack;
+    std::function<void()> onForward;
+
+private:
+    static LRESULT CALLBACK subclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                         UINT_PTR subclassId, DWORD_PTR refData);
+    void fillDispInfo(NMLVDISPINFOW& info);
+    void sortBy(int column);
+    void updateHeaderArrows();
+    void activateSelected();
+    int rowAtClient(POINT client) const;
+    void activateAt(POINT client);
+    void openInNewTabAt(POINT client);
+    void beginDrag(int item);
+    void releaseDropTarget();
+    int folderRowAt(POINT screen) const;
+    void setDropRow(int row);
+    void requestThumbnails(int from, int to);
+    void requestVisible();
+    void drawThumbnail(const NMCUSTOMDRAW& draw, const RECT& icon); // centered in icon
+    void notifySelection();
+    int scale(int value) const { return MulDiv(value, dpi_, 96); }
+    void drawRow(const NMCUSTOMDRAW& draw);
+    void drawTile(const NMCUSTOMDRAW& draw); // one item in the views other than Details
+    void stepGlow();
+    bool itemCell(int row, RECT& cell) const; // the whole area an item is drawn in
+    void drawMessage(HDC dc, const wchar_t* text, bool fill);
+    void setHotRow(int row);
+    void updateHotRow();
+    void invalidateRow(int row);
+    static LRESULT CALLBACK headerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR subclassId, DWORD_PTR refData);
+    void paintHeader(HWND header);
+    void setHeaderHot(HWND header, int item);
+
+    HWND hwnd_ = nullptr;
+    std::vector<FileEntry> entries_;
+    SortSpec sortSpec_{};
+    Path folder_;
+    platform::DropTarget* dropTarget_ = nullptr;
+    int dropRow_ = -1;
+    bool dragging_ = false;
+    int thumbSize_ = 0;
+    Theme theme_ = Theme::dark();
+    int dpi_ = 96;
+    HIMAGELIST icons_ = nullptr; // drawn by drawRow; owned here
+    ViewMode mode_ = ViewMode::Details;
+    HIMAGELIST spacer_ = nullptr;    // sets the Details row height
+    HIMAGELIST modeIcons_ = nullptr; // icons for the other views
+    HIMAGELIST wideSpacer_ = nullptr; // sets the item size in Small icons and List
+    int iconPx_ = 0;
+    int nameWidth_ = 0; // Name column width in Details
+    std::map<int, float> glow_; // hover strength (0..1) of the names still lit or fading
+    ULONGLONG glowTick_ = 0;
+    HFONT uiFont_ = nullptr;
+    HFONT chevronFont_ = nullptr;
+    int hotRow_ = -1;
+    int headerHot_ = -1;
+    int headerPressed_ = -1;
+    LoadState loadState_ = LoadState::Idle;
+    std::wstring typed_; // type-ahead buffer
+    ULONGLONG typedAt_ = 0;
+    ThumbnailCache cache_;       // declared before worker_, so the worker stops first
+    ThumbWorker worker_{cache_};
+};
+
+} // namespace fc::ui

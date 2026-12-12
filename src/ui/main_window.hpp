@@ -1,0 +1,113 @@
+#pragma once
+
+#include <windows.h>
+
+#include <functional>
+
+#include "core/result.hpp"
+#include "ui/address_bar.hpp"
+#include "ui/command_bar.hpp"
+#include "ui/file_list.hpp"
+#include "ui/icon_button.hpp"
+#include "ui/layout.hpp"
+#include "ui/preview_pane.hpp"
+#include "ui/search_box.hpp"
+#include "ui/sidebar.hpp"
+#include "ui/status_bar.hpp"
+#include "ui/tab_strip.hpp"
+#include "ui/theme.hpp"
+
+namespace fc::ui {
+
+// WM_COMMAND ids shared by the toolbar buttons and the accelerators.
+inline constexpr int kCommandBack = 101;
+inline constexpr int kCommandForward = 102;
+inline constexpr int kCommandUp = 103;
+inline constexpr int kCommandNewTab = 104;
+inline constexpr int kCommandCloseTab = 105;
+inline constexpr int kCommandNextTab = 106;
+inline constexpr int kCommandCopy = 107;
+inline constexpr int kCommandCut = 108;
+inline constexpr int kCommandPaste = 109;
+inline constexpr int kCommandDelete = 110;
+inline constexpr int kCommandRename = 111;
+inline constexpr int kCommandNewFolder = 112;
+inline constexpr int kCommandCancelSearch = 113;
+inline constexpr int kCommandBuildIndex = 114;
+inline constexpr int kCommandSettings = 115;
+inline constexpr int kCommandCrawlerSettings = 116; // the ProjectCrawler row in Settings > Tools
+// Posted to the main window when the Project Crawler script has finished.
+inline constexpr UINT kMapDoneMessage = WM_APP + 0x200;
+
+class MainWindow {
+public:
+    MainWindow() = default;
+    ~MainWindow();
+
+    MainWindow(const MainWindow&) = delete;
+    MainWindow& operator=(const MainWindow&) = delete;
+
+    Result<void> create(HINSTANCE instance);
+    void show(int showCommand);
+
+    HWND handle() const { return hwnd_; }
+    const Layout& layout() const { return layout_; }
+    FileList& fileList() { return fileList_; }
+    AddressBar& addressBar() { return addressBar_; }
+    SearchBox& searchBox() { return searchBox_; }
+    TabStrip& tabStrip() { return tabStrip_; }
+    PreviewPane& previewPane() { return previewPane_; }
+    CommandBar& commandBar() { return commandBar_; }
+    Sidebar& sidebar() { return sidebar_; }
+    StatusBar& statusBar() { return statusBar_; }
+
+    void setNavigationState(bool canBack, bool canForward, bool canUp);
+    void togglePreview();
+    // The settings page takes the place of the file list and preview pane.
+    void setSettingsVisible(bool visible);
+    bool settingsVisible() const { return settingsVisible_; }
+    void showTools(); // opens Settings on its Tools section
+    void applyWindowChrome(const Theme& theme);
+
+    std::function<void(int)> onCommand;
+    // The file list selection changed (MainWindow owns FileList::onSelectionChanged for the preview).
+    std::function<void()> onSelectionChanged;
+    // WM_FC_JOB_DONE, WM_FC_PROGRESS and WM_FC_SEARCH_HITS posted by worker threads.
+    std::function<void(UINT, WPARAM, LPARAM)> onJobMessage;
+
+private:
+    static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    LRESULT handleMessage(UINT message, WPARAM wParam, LPARAM lParam);
+    void updateLayout();
+    void styleSettingsButton();
+    void showCrawlerPage(bool open);
+    void paintSettings(HDC dc, const RECT& page) const;
+    void drawToolButton(const DRAWITEMSTRUCT& item) const;
+    void updateFont();
+    void applyDpi();
+    void paintBackground(HDC dc) const;
+
+    HWND hwnd_ = nullptr;
+    IconButton backButton_;
+    IconButton forwardButton_;
+    IconButton upButton_;
+    IconButton settingsButton_; // fixed at the bottom of the sidebar
+    RECT settingsStrip_{};
+    HFONT font_ = nullptr;
+    Theme theme_ = Theme::dark();
+    Layout layout_{};
+    bool previewVisible_ = false;
+    bool settingsVisible_ = false;
+    bool crawlerPage_ = false; // Settings > ProjectCrawler instead of the Tools list
+    HWND toolButton_ = nullptr; // "ProjectCrawler" on the Tools list, "Back" on its page
+    TabStrip tabStrip_;
+    AddressBar addressBar_;
+    SearchBox searchBox_;
+    FileList fileList_;
+    PreviewPane previewPane_;
+    CommandBar commandBar_;
+    Sidebar sidebar_;
+    StatusBar statusBar_;
+};
+
+} // namespace fc::ui

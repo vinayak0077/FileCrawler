@@ -1,0 +1,1419 @@
+#include "ui/file_list.hpp"
+
+#include <shellapi.h>
+#include <uxtheme.h>
+#include <windowsx.h>
+
+#include <algorithm>
+#include <cstring>
+#include <cassert>
+#include <cwchar>
+#include <cwctype>
+#include <iterator>
+#include <string>
+#include <utility>
+
+#include "core/log.hpp"
+#include "ui/icon_pack.hpp"
+#include "platform/drag_source.hpp"
+
+#pragma comment(lib, "uxtheme.lib")
+
+#ifdef _MSC_VER
+#pragma comment(lib, "msimg32.lib")
+#endif
+
+namespace fc::ui {
+
+namespace {
+
+struct ColumnInfo {
+    const wchar_t* title;
+    int width;
+    int format;
+};
+
+constexpr ColumnInfo kColumns[] = {
+    {L"Name", 300, LVCFMT_LEFT},
+    {L"Size", 90, LVCFMT_RIGHT},
+    {L"Modified", 150, LVCFMT_LEFT},
+    {L"Type", 100, LVCFMT_LEFT},
+};
+constexpr int kColumnCount = static_cast<int>(std::size(kColumns));
+
+// Image list slots: a transparent one (a thumbnail is drawn over it), then two placeholders.
+constexpr int kImageBlank = 0;
+constexpr int kImageFolder = 1;
+constexpr int kImageFile = 2; // any type not listed below
+
+// File type icons (assets/icons/<size>/ft_<name>.png), in image list order after kImageFile.
+// Each list holds extensions or whole file names, lower case, with a space on both sides.
+struct TypeIcon {
+    const wchar_t* icon;
+    const wchar_t* matches;
+};
+
+constexpr TypeIcon kTypeIcons[] = {
+    {L"code", L" py pyw pyi "},
+    {L"code", L" c h "},
+    {L"code", L" cpp cc cxx hpp hh hxx ixx inl "},
+    {L"code", L" cs "},
+    {L"code", L" java jar class "},
+    {L"code", L" js mjs cjs "},
+    {L"code", L" ts mts cts "},
+    {L"code", L" html htm xhtml "},
+    {L"code", L" css scss sass less "},
+    {L"code", L" jsx tsx "},
+    {L"code", L" php "},
+    {L"code", L" rs "},
+    {L"code", L" go "},
+    {L"code", L" rb gemfile "},
+    {L"code", L" swift "},
+    {L"code", L" kt kts "},
+    {L"code", L" dart "},
+    {L"code", L" lua "},
+    {L"code", L" r rmd "},
+    {L"code", L" sh bash zsh bat cmd "},
+    {L"code", L" ps1 psm1 psd1 "},
+    {L"database", L" sql "},
+    {L"code", L" ipynb "},
+    {L"code", L" json jsonc "},
+    {L"code", L" env "},
+    {L"code", L" gitignore gitattributes gitmodules .git "},
+    {L"code", L" dockerfile dockerignore docker-compose.yml compose.yaml "},
+    {L"code", L" makefile cmakelists.txt cmake mk ninja gradle sln vcxproj "},
+    {L"pdf", L" pdf "},
+    {L"document", L" doc docx odt rtf "},
+    {L"document", L" xls xlsx xlsm ods csv tsv "},
+    {L"document", L" ppt pptx odp "},
+    {L"document", L" txt log "},
+    {L"document", L" md markdown "},
+    {L"image", L" png jpg jpeg gif bmp tif tiff webp ico heic "},
+    {L"image", L" svg "},
+    {L"audio", L" mp3 wav flac aac ogg m4a wma "},
+    {L"video", L" mp4 mkv avi mov wmv webm flv "},
+    {L"archive", L" zip rar 7z tar gz bz2 xz iso cab "},
+    {L"file", L" exe msi "},
+    {L"file", L" dll lib so "},
+    {L"database", L" db sqlite sqlite3 mdb accdb "},
+    {L"file", L" ttf otf woff woff2 fon "},
+};
+
+// Whole name first (Dockerfile, CMakeLists.txt, .git), then the extension.
+int typeImage(const FileEntry& entry)
+{
+    std::wstring name = entry.name;
+    for (wchar_t& c : name) {
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    const size_t dot = name.find_last_of(L'.');
+    const std::wstring whole = L" " + name + L" ";
+    const std::wstring ext = dot == std::wstring::npos ? std::wstring() : L" " + name.substr(dot + 1) + L" ";
+    for (const std::wstring* key : {&whole, &ext}) {
+        if (key->empty() || (entry.isDirectory && name != L".git")) {
+            continue;
+        }
+        for (size_t i = 0; i < std::size(kTypeIcons); ++i) {
+            if (std::wstring_view(kTypeIcons[i].matches).find(*key) != std::wstring_view::npos) {
+                return kImageFile + 1 + static_cast<int>(i);
+            }
+        }
+    }
+    return entry.isDirectory ? kImageFolder : kImageFile;
+}
+constexpr int kMaxThumbRequests = 256;
+constexpr UINT_PTR kGlowTimer = 0xF10;
+constexpr float kGlowMs = 180.0f;
+
+// Icon size at 96 DPI, in ViewMode order (Details has its own list).
+constexpr int kViewIconSize[] = {128, 96, 48, 20, 20};
+
+std::wstring formatSize(uint64_t size)
+{
+    constexpr uint64_t kKb = 1024;
+    constexpr uint64_t kMb = kKb * 1024;
+    constexpr uint64_t kGb = kMb * 1024;
+    wchar_t buffer[32] = {};
+    if (size < kMb) {
+        swprintf_s(buffer, L"%llu KB", (size + kKb - 1) / kKb);
+    } else if (size < kGb) {
+        swprintf_s(buffer, L"%.1f MB", static_cast<double>(size) / static_cast<double>(kMb));
+    } else {
+        swprintf_s(buffer, L"%.1f GB", static_cast<double>(size) / static_cast<double>(kGb));
+    }
+    return buffer;
+}
+
+std::wstring formatDate(uint64_t ticks)
+{
+    const FILETIME fileTime{static_cast<DWORD>(ticks & 0xFFFFFFFFu), static_cast<DWORD>(ticks >> 32)};
+    SYSTEMTIME utc{};
+    SYSTEMTIME local{};
+    if (ticks == 0 || !FileTimeToSystemTime(&fileTime, &utc) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
+        return {};
+    }
+    wchar_t buffer[32] = {};
+    swprintf_s(buffer, L"%04d-%02d-%02d %02d:%02d", local.wYear, local.wMonth, local.wDay,
+               local.wHour, local.wMinute);
+    return buffer;
+}
+
+std::wstring typeOf(const FileEntry& entry)
+{
+    if (entry.isDirectory) {
+        return L"File folder";
+    }
+    const size_t dot = entry.name.find_last_of(L'.');
+    if (dot == std::wstring::npos || dot == 0 || dot + 1 == entry.name.size()) {
+        return L"File";
+    }
+    std::wstring type = entry.name.substr(dot + 1);
+    for (wchar_t& c : type) {
+        c = static_cast<wchar_t>(std::towupper(c));
+    }
+    return type + L" File";
+}
+
+bool wantsThumbnail(const FileEntry& entry)
+{
+    if (entry.isDirectory) {
+        return false;
+    }
+    const size_t dot = entry.name.find_last_of(L'.');
+    if (dot == std::wstring::npos) {
+        return false;
+    }
+    std::wstring ext = entry.name.substr(dot + 1);
+    for (wchar_t& c : ext) {
+        c = static_cast<wchar_t>(std::towlower(c));
+    }
+    return ext == L"png" || ext == L"jpg" || ext == L"jpeg" || ext == L"bmp" || ext == L"gif" ||
+           ext == L"tif" || ext == L"tiff";
+}
+
+void addShellIcon(HIMAGELIST list, const wchar_t* name, DWORD attributes)
+{
+    SHFILEINFOW info{};
+    if (SHGetFileInfoW(name, attributes, &info, sizeof(info),
+                       SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) != 0 &&
+        info.hIcon != nullptr) {
+        ImageList_AddIcon(list, info.hIcon);
+        DestroyIcon(info.hIcon);
+    }
+}
+
+void addPackIcon(HIMAGELIST list, const wchar_t* packName, int size, const wchar_t* shellName, DWORD attributes)
+{
+    if (HICON icon = IconPack::load(packName, size)) {
+        ImageList_AddIcon(list, icon);
+        DestroyIcon(icon);
+    } else {
+        addShellIcon(list, shellName, attributes); // icon files missing: keep the Windows icon
+    }
+}
+
+HIMAGELIST makeImageList(int size)
+{
+    HIMAGELIST list = ImageList_Create(size, size, ILC_COLOR32, 3 + static_cast<int>(std::size(kTypeIcons)), 1);
+    if (list == nullptr) {
+        return nullptr;
+    }
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP blank = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (blank != nullptr) {
+        ImageList_Add(list, blank, nullptr); // all zero: fully transparent
+        DeleteObject(blank);
+    }
+    addPackIcon(list, L"folder_a", size, L"folder", FILE_ATTRIBUTE_DIRECTORY);
+    addPackIcon(list, L"file", size, L"file", FILE_ATTRIBUTE_NORMAL);
+    for (const TypeIcon& type : kTypeIcons) {
+        addPackIcon(list, type.icon, size, L"file", FILE_ATTRIBUTE_NORMAL);
+    }
+    return list;
+}
+
+std::wstring cellText(const FileEntry& entry, int column)
+{
+    switch (column) {
+    case 0: return entry.name;
+    case 1: return entry.isDirectory ? std::wstring() : formatSize(entry.size);
+    case 2: return formatDate(entry.modified);
+    case 3: return typeOf(entry);
+    default: return {};
+    }
+}
+
+void fillRect(HDC dc, const RECT& rect, COLORREF color)
+{
+    SetDCBrushColor(dc, color);
+    FillRect(dc, &rect, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+}
+
+void roundRect(HDC dc, const RECT& rect, int radius, COLORREF fill, COLORREF outline, int width)
+{
+    const HPEN pen = CreatePen(PS_INSIDEFRAME, width, outline);
+    const HGDIOBJ oldPen = SelectObject(dc, pen);
+    const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, fill);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius * 2, radius * 2);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
+}
+
+// First entry at or after start (wrapping) whose name begins with prefix, ignoring case; -1 if none.
+int findByPrefix(const std::vector<FileEntry>& entries, const std::wstring& prefix, int start)
+{
+    const int count = static_cast<int>(entries.size());
+    const int length = static_cast<int>(prefix.size());
+    for (int step = 0; step < count && length > 0; ++step) {
+        const int i = (std::max(start, 0) + step) % count;
+        const std::wstring& name = entries[static_cast<size_t>(i)].name;
+        if (static_cast<int>(name.size()) >= length &&
+            CompareStringOrdinal(name.c_str(), length, prefix.c_str(), length, TRUE) == CSTR_EQUAL) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+} // namespace
+
+Result<void> FileList::create(HWND parent, HINSTANCE instance)
+{
+#ifndef NDEBUG
+    std::vector<FileEntry> check(2);
+    check[0].name = L"apple";
+    check[1].name = L"Project";
+    assert(findByPrefix(check, L"pro", 0) == 1 && findByPrefix(check, L"a", 1) == 0);
+    assert(findByPrefix(check, L"x", 0) == -1);
+#endif
+    hwnd_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP |
+                                LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS |
+                                LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS, // we destroy the image lists
+                            0, 0, 0, 0, parent, nullptr, instance, nullptr);
+    if (hwnd_ == nullptr) {
+        return Fail(ErrorCode::IoError, L"Creating the file list failed", GetLastError());
+    }
+
+    ListView_SetExtendedListViewStyle(hwnd_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+
+    dpi_ = static_cast<int>(GetDpiForWindow(hwnd_));
+    const Metrics metrics = scaledMetrics(dpi_);
+    uiFont_ = createUiFont(dpi_);
+    chevronFont_ = createIconFont(MulDiv(dpi_, 5, 8)); // 10 px glyphs instead of 16
+    SendMessageW(hwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), FALSE);
+
+    thumbSize_ = scale(24);
+    icons_ = makeImageList(thumbSize_);
+    // Row height: an empty image list as tall as the row (minus the 1 px the control adds) sets it.
+    spacer_ = ImageList_Create(thumbSize_, metrics.listRowHeight - 1, ILC_COLOR32, 0, 1);
+    ListView_SetImageList(hwnd_, spacer_, LVSIL_SMALL);
+    wideSpacer_ = ImageList_Create(scale(190), metrics.listRowHeight, ILC_COLOR32, 0, 1);
+    // Thumbnails are made once at the largest view's size and scaled down for the others.
+    worker_.start(parent, std::min(scale(kViewIconSize[0]), 256));
+
+    for (int i = 0; i < kColumnCount; ++i) {
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        column.fmt = kColumns[i].format;
+        column.cx = scale(kColumns[i].width);
+        column.pszText = const_cast<wchar_t*>(kColumns[i].title);
+        column.iSubItem = i;
+        ListView_InsertColumn(hwnd_, i, &column);
+    }
+
+    SetWindowSubclass(hwnd_, &FileList::subclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
+    SetWindowSubclass(ListView_GetHeader(hwnd_), &FileList::headerProc, 2,
+                      reinterpret_cast<DWORD_PTR>(this));
+    updateHeaderArrows();
+    setTheme(theme_);
+
+    dropTarget_ = platform::DropTarget::create();
+    dropTarget_->onOver = [this](POINT screen) {
+        const int row = folderRowAt(screen);
+        setDropRow(row);
+        // Internal drags onto a folder move; everything else defaults to copy.
+        dropTarget_->setDefaultEffect(dragging_ && row >= 0 ? DROPEFFECT_MOVE : DROPEFFECT_COPY);
+        return true;
+    };
+    dropTarget_->onLeave = [this] { setDropRow(-1); };
+    dropTarget_->onDrop = [this](std::vector<Path> paths, DWORD effect, POINT screen) {
+        if (loadState_ != LoadState::Idle) {
+            return; // the rows on screen are not the folder the user is going to
+        }
+        const int row = folderRowAt(screen);
+        const Path destination = row >= 0 ? entries_[static_cast<size_t>(row)].path : folder_;
+        std::erase_if(paths, [&destination](const Path& source) { return source == destination; });
+        if (!paths.empty() && !destination.empty() && onDropFiles) {
+            onDropFiles(std::move(paths), effect, destination);
+        }
+    };
+    if (auto attached = dropTarget_->attach(hwnd_); !attached.ok()) {
+        Log::warn(L"Drag and drop is unavailable: " + attached.error().message);
+        releaseDropTarget();
+    }
+    return Ok();
+}
+
+void FileList::setBounds(const RECT& bounds)
+{
+    if (hwnd_ != nullptr) {
+        MoveWindow(hwnd_, bounds.left, bounds.top, bounds.right - bounds.left,
+                   bounds.bottom - bounds.top, TRUE);
+    }
+}
+
+void FileList::setTheme(const Theme& theme)
+{
+    theme_ = theme;
+    if (hwnd_ != nullptr) {
+        SetWindowTheme(hwnd_, theme_.isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+        theme_.applyToListView(hwnd_);
+        InvalidateRect(ListView_GetHeader(hwnd_), nullptr, FALSE);
+    }
+}
+
+void FileList::setListing(const Listing& listing)
+{
+    loadState_ = LoadState::Idle; // new rows replace whatever was pending
+    entries_ = listing.entries;
+    folder_ = listing.folder;
+    dropRow_ = -1;
+    hotRow_ = -1;
+    glow_.clear();
+    sortEntries(entries_, sortSpec_);
+    ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+    // LVSICF_NOSCROLL is only valid in Details and List.
+    ListView_SetItemCountEx(hwnd_, static_cast<int>(entries_.size()),
+                            mode_ == ViewMode::Details || mode_ == ViewMode::List ? LVSICF_NOSCROLL : 0);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    requestVisible();
+}
+
+void FileList::setViewMode(ViewMode mode)
+{
+    if (hwnd_ == nullptr || mode == mode_) {
+        return;
+    }
+    if (mode_ == ViewMode::Details) {
+        nameWidth_ = ListView_GetColumnWidth(hwnd_, 0);
+    }
+    mode_ = mode;
+    hotRow_ = -1;
+    glow_.clear();
+
+    const HIMAGELIST old = modeIcons_;
+    modeIcons_ = nullptr;
+    if (mode != ViewMode::Details) {
+        iconPx_ = scale(kViewIconSize[static_cast<int>(mode)]);
+        modeIcons_ = makeImageList(iconPx_);
+    }
+    const bool big = mode <= ViewMode::Medium;
+    const bool smallIcons = mode == ViewMode::Small || mode == ViewMode::List;
+    ListView_SetImageList(hwnd_, big ? modeIcons_ : nullptr, LVSIL_NORMAL);
+    ListView_SetImageList(hwnd_, smallIcons ? wideSpacer_ : spacer_, LVSIL_SMALL);
+
+    constexpr DWORD kViews[] = {LV_VIEW_ICON, LV_VIEW_ICON,  LV_VIEW_ICON,
+                                LV_VIEW_SMALLICON, LV_VIEW_LIST, LV_VIEW_DETAILS};
+    ListView_SetView(hwnd_, kViews[static_cast<int>(mode)]);
+    if (big) {
+        ListView_SetIconSpacing(hwnd_, iconPx_ + scale(64), iconPx_ + scale(48));
+    } else if (mode == ViewMode::List) {
+        ListView_SetColumnWidth(hwnd_, 0, scale(240));
+    } else if (mode == ViewMode::Details) {
+        ListView_SetColumnWidth(hwnd_, 0, nameWidth_);
+    }
+    if (old != nullptr) {
+        ImageList_Destroy(old);
+    }
+    InvalidateRect(hwnd_, nullptr, TRUE);
+    requestVisible();
+}
+
+void FileList::setLoadState(LoadState state)
+{
+    if (hwnd_ == nullptr || state == loadState_) {
+        return;
+    }
+    const bool wasIdle = loadState_ == LoadState::Idle;
+    const bool wasMessage = loadState_ == LoadState::Loading;
+    loadState_ = state;
+    if (state != LoadState::Idle) {
+        setDropRow(-1);
+    }
+    if (wasMessage || state == LoadState::Loading) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+    if (state == LoadState::Idle) {
+        updateHotRow();
+    }
+    if (wasIdle || state == LoadState::Idle) {
+        notifySelection(); // the selection is hidden while not Idle
+    }
+}
+
+void FileList::setSortSpec(SortSpec spec)
+{
+    sortSpec_ = spec;
+    if (hwnd_ != nullptr) {
+        updateHeaderArrows();
+    }
+}
+
+std::vector<int> FileList::selectedIndices() const
+{
+    std::vector<int> indices;
+    if (loadState_ != LoadState::Idle) {
+        return indices;
+    }
+    for (int index = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED); index >= 0;
+         index = ListView_GetNextItem(hwnd_, index, LVNI_SELECTED)) {
+        indices.push_back(index);
+    }
+    return indices;
+}
+
+std::vector<Path> FileList::selectedPaths() const
+{
+    std::vector<Path> paths;
+    for (const int index : selectedIndices()) {
+        paths.push_back(entries_[static_cast<size_t>(index)].path);
+    }
+    return paths;
+}
+
+std::wstring FileList::selectedName() const
+{
+    int index = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED | LVNI_SELECTED);
+    if (index < 0) {
+        index = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED);
+    }
+    return index >= 0 && static_cast<size_t>(index) < entries_.size()
+        ? entries_[static_cast<size_t>(index)].name : std::wstring();
+}
+
+void FileList::restoreView(int topIndex, std::wstring_view selectedName)
+{
+    typed_.clear();
+    const int count = static_cast<int>(entries_.size());
+
+    // Freeze painting while the scroll position is rebuilt. Scrolling with redraw on makes
+    // the list shift the pixels it already shows (the previous folder's rows), which is the
+    // visible "jump down, blank top, then new files" flash. Repaint once at the end instead.
+    SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
+    ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    if (count > 0) {
+        // Scrolling shifts the old folder's pixels, so skip it when already on the wanted row (usually row 0).
+        // Going to the end first makes the second call put topIndex on the first visible row.
+        // Not needed when every row fits on one page, because nothing can scroll.
+        if (mode_ != ViewMode::Details) {
+            ListView_EnsureVisible(hwnd_, 0, FALSE); // scroll position is only restored in Details
+        } else if (ListView_GetTopIndex(hwnd_) != std::clamp(topIndex, 0, count - 1)) {
+            if (count > ListView_GetCountPerPage(hwnd_)) {
+                ListView_EnsureVisible(hwnd_, count - 1, FALSE);
+            }
+            ListView_EnsureVisible(hwnd_, std::clamp(topIndex, 0, count - 1), FALSE);
+        }
+
+        const std::wstring name(selectedName);
+        for (int i = 0; i < count && !name.empty(); ++i) {
+            if (_wcsicmp(entries_[static_cast<size_t>(i)].name.c_str(), name.c_str()) == 0) {
+                ListView_SetItemState(hwnd_, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+                ListView_SetSelectionMark(hwnd_, i);
+                ListView_EnsureVisible(hwnd_, i, FALSE);
+                break;
+            }
+        }
+    }
+    SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
+    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+
+    if (count == 0) {
+        return;
+    }
+    updateHotRow();
+    requestVisible();
+}
+
+bool FileList::handleNotify(NMHDR* header, LRESULT& result)
+{
+    result = 0;
+    switch (header->code) {
+    case LVN_GETDISPINFOW:
+        fillDispInfo(*reinterpret_cast<NMLVDISPINFOW*>(header));
+        return true;
+    case LVN_COLUMNCLICK:
+        sortBy(reinterpret_cast<NMLISTVIEW*>(header)->iSubItem);
+        return true;
+    case NM_DBLCLK:
+        activateAt(reinterpret_cast<NMITEMACTIVATE*>(header)->ptAction);
+        return true;
+    case LVN_BEGINDRAG:
+        beginDrag(reinterpret_cast<NMLISTVIEW*>(header)->iItem);
+        return true;
+    case LVN_ODCACHEHINT: {
+        const auto* hint = reinterpret_cast<NMLVCACHEHINT*>(header);
+        requestThumbnails(hint->iFrom, hint->iTo);
+        return true;
+    }
+    case LVN_ITEMCHANGED: {
+        const auto* change = reinterpret_cast<NMLISTVIEW*>(header);
+        if ((change->uChanged & LVIF_STATE) != 0 &&
+            ((change->uOldState ^ change->uNewState) & LVIS_SELECTED) != 0) {
+            notifySelection();
+        }
+        return true;
+    }
+    case LVN_ODFINDITEMW: {
+        const auto* find = reinterpret_cast<NMLVFINDITEMW*>(header);
+        if ((find->lvfi.flags & LVFI_STRING) == 0) {
+            return false;
+        }
+        // Our own buffer, not lvfi.psz: it resets after exactly 1 second.
+        std::wstring prefix = typed_;
+        // One letter repeated ("ppp") cycles through the matches, as in Explorer.
+        if (!prefix.empty() && prefix.find_first_not_of(prefix.front()) == std::wstring::npos) {
+            prefix.resize(1);
+        }
+        const int focused = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED);
+        result = findByPrefix(entries_, prefix, prefix.size() == 1 ? focused + 1 : focused);
+        return true;
+    }
+    case LVN_ODSTATECHANGED:
+        notifySelection();
+        return true;
+    case NM_CUSTOMDRAW: {
+        auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(header);
+        switch (draw->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT:
+            if (loadState_ == LoadState::Loading) {
+                drawMessage(draw->nmcd.hdc, L"Loading...", true); // no old rows underneath
+                result = CDRF_SKIPDEFAULT;
+            } else {
+                result = CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT;
+            }
+            break;
+        case CDDS_ITEMPREPAINT:
+            if (mode_ == ViewMode::Details) {
+                drawRow(draw->nmcd);
+                result = CDRF_SKIPDEFAULT;
+            } else {
+                drawTile(draw->nmcd); // drawn here so Windows adds no hover box
+                result = CDRF_SKIPDEFAULT;
+            }
+            break;
+        case CDDS_POSTPAINT: {
+            // The blank space under the last row shows faint column lines; paint it over with the background.
+            RECT blank{};
+            GetClientRect(hwnd_, &blank);
+            blank.top = scaledMetrics(dpi_).listHeaderHeight;
+            if (mode_ != ViewMode::Details) {
+                blank.top = blank.bottom; // no column lines to hide
+            } else if (!entries_.empty()) {
+                RECT last{};
+                if (ListView_GetItemRect(hwnd_, static_cast<int>(entries_.size()) - 1, &last, LVIR_BOUNDS)) {
+                    blank.top = std::max(blank.top, last.bottom);
+                } else {
+                    blank.top = blank.bottom; // cannot tell where the rows end, so leave it alone
+                }
+            }
+            if (blank.top < blank.bottom) {
+                fillRect(draw->nmcd.hdc, blank, theme_.bg);
+            }
+            if (entries_.empty() && !folder_.empty()) {
+                drawMessage(draw->nmcd.hdc, L"This folder is empty", false);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+void FileList::onThumbnailsReady()
+{
+    worker_.acknowledge();
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    if (mode_ != ViewMode::Details) {
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return;
+    }
+    // Repaint only the visible image icons, not the whole list.
+    const int top = std::max(ListView_GetTopIndex(hwnd_), 0);
+    const int last = std::min(top + ListView_GetCountPerPage(hwnd_), static_cast<int>(entries_.size()) - 1);
+    for (int i = top; i <= last; ++i) {
+        RECT row{};
+        if (wantsThumbnail(entries_[static_cast<size_t>(i)]) &&
+            ListView_GetItemRect(hwnd_, i, &row, LVIR_BOUNDS)) {
+            row.left += scale(10); // same position drawRow uses
+            row.right = row.left + thumbSize_;
+            InvalidateRect(hwnd_, &row, FALSE);
+        }
+    }
+}
+
+void FileList::fillDispInfo(NMLVDISPINFOW& info)
+{
+    LVITEMW& item = info.item;
+    if (item.iItem < 0 || static_cast<size_t>(item.iItem) >= entries_.size()) {
+        return;
+    }
+    const FileEntry& entry = entries_[static_cast<size_t>(item.iItem)];
+
+    if ((item.mask & LVIF_IMAGE) != 0 && item.iSubItem == 0) {
+        const bool hasThumbnail = wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) != nullptr;
+        item.iImage = hasThumbnail ? kImageBlank : typeImage(entry);
+    }
+
+    if ((item.mask & LVIF_TEXT) == 0 || item.cchTextMax <= 0) {
+        return;
+    }
+    const std::wstring text = cellText(entry, item.iSubItem);
+    wcsncpy_s(item.pszText, static_cast<size_t>(item.cchTextMax), text.c_str(), _TRUNCATE);
+}
+
+void FileList::requestThumbnails(int from, int to)
+{
+    const int first = std::max(from, 0);
+    const int last = std::min({to, first + kMaxThumbRequests - 1, static_cast<int>(entries_.size()) - 1});
+    // Last to first, so the first visible row ends up at the front of the worker's queue.
+    for (int i = last; i >= first; --i) {
+        const FileEntry& entry = entries_[static_cast<size_t>(i)];
+        if (wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) == nullptr) {
+            worker_.request(entry.path, entry.modified);
+        }
+    }
+}
+
+void FileList::requestVisible()
+{
+    if (hwnd_ == nullptr) {
+        return;
+    }
+    const int top = ListView_GetTopIndex(hwnd_);
+    requestThumbnails(top, top + ListView_GetCountPerPage(hwnd_));
+}
+
+void FileList::drawThumbnail(const NMCUSTOMDRAW& draw, const RECT& icon)
+{
+    const auto index = static_cast<size_t>(draw.dwItemSpec);
+    if (index >= entries_.size()) {
+        return;
+    }
+    const FileEntry& entry = entries_[index];
+    if (!wantsThumbnail(entry)) {
+        return;
+    }
+    const auto image = cache_.find(entry.path, entry.modified);
+    if (!image || image->width <= 0 || image->height <= 0 ||
+        image->pixels.size() < static_cast<size_t>(image->width) * static_cast<size_t>(image->height) * 4) {
+        return;
+    }
+
+    const int box = static_cast<int>(std::min(icon.right - icon.left, icon.bottom - icon.top));
+    int width = image->width;
+    int height = image->height;
+    const int longest = std::max(width, height);
+    if (longest > box && box > 0) {
+        width = width * box / longest;
+        height = height * box / longest;
+    }
+    if (width <= 0 || height <= 0) {
+        return;
+    }
+
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = image->width;
+    info.bmiHeader.biHeight = -image->height; // top-down
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    const int dstX = icon.left + (static_cast<int>(icon.right - icon.left) - width) / 2;
+    const int dstY = icon.top + (static_cast<int>(icon.bottom - icon.top) - height) / 2;
+    if (image->hasAlpha) { // transparent PNGs: blend over the tile background instead of copying
+        void* bits = nullptr;
+        HBITMAP dib = CreateDIBSection(draw.hdc, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (dib != nullptr && bits != nullptr) {
+            std::memcpy(bits, image->pixels.data(),
+                        static_cast<size_t>(image->width) * static_cast<size_t>(image->height) * 4);
+            HDC memory = CreateCompatibleDC(draw.hdc);
+            HGDIOBJ old = SelectObject(memory, dib);
+            BLENDFUNCTION alphaBlend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            const BOOL ok = AlphaBlend(draw.hdc, dstX, dstY, width, height, memory, 0, 0, image->width,
+                                       image->height, alphaBlend);
+            SelectObject(memory, old);
+            DeleteDC(memory);
+            DeleteObject(dib);
+            if (ok) {
+                return;
+            }
+        } else if (dib != nullptr) {
+            DeleteObject(dib);
+        }
+    }
+    SetStretchBltMode(draw.hdc, HALFTONE);
+    StretchDIBits(draw.hdc, icon.left + (static_cast<int>(icon.right - icon.left) - width) / 2,
+                  icon.top + (static_cast<int>(icon.bottom - icon.top) - height) / 2, width, height,
+                  0, 0, image->width, image->height, image->pixels.data(), &info, DIB_RGB_COLORS,
+                  SRCCOPY);
+}
+
+void FileList::drawRow(const NMCUSTOMDRAW& draw)
+{
+    const int index = static_cast<int>(draw.dwItemSpec);
+    RECT row{};
+    RECT icon{};
+    if (index < 0 || static_cast<size_t>(index) >= entries_.size() ||
+        !ListView_GetItemRect(hwnd_, index, &row, LVIR_BOUNDS) ||
+        !ListView_GetItemRect(hwnd_, index, &icon, LVIR_ICON)) {
+        return;
+    }
+    const FileEntry& entry = entries_[static_cast<size_t>(index)];
+    const Metrics metrics = scaledMetrics(dpi_);
+    const HDC dc = draw.hdc;
+    const int saved = SaveDC(dc);
+
+    // Ask the control: CDIS_SELECTED in uItemState is unreliable with LVS_SHOWSELALWAYS.
+    const UINT state = ListView_GetItemState(hwnd_, index, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
+    const bool selected = (state & LVIS_SELECTED) != 0;
+    const bool dropTarget = (state & LVIS_DROPHILITED) != 0;
+    const bool listFocused = GetFocus() == hwnd_;
+    const bool ring = dropTarget || (listFocused && (state & LVIS_FOCUSED) != 0);
+
+    fillRect(dc, row, theme_.bg);
+    RECT pill = row;
+    InflateRect(&pill, -scale(2), -scale(2));
+    COLORREF fill = theme_.bg;
+    if (selected) {
+        fill = listFocused ? theme_.selection : theme_.selectionInactive;
+    } else if (dropTarget) {
+        fill = theme_.selection;
+    } else if (index == hotRow_) {
+        fill = theme_.hover;
+    }
+    if (fill != theme_.bg || ring) {
+        roundRect(dc, pill, metrics.cornerRadius, fill, ring ? theme_.accent : fill, metrics.focusRingWidth);
+    }
+    if (selected) {
+        const RECT bar{pill.left, pill.top + scale(4), pill.left + metrics.accentBarWidth,
+                       pill.bottom - scale(4)};
+        fillRect(dc, bar, theme_.accent);
+    }
+
+    SetBkMode(dc, TRANSPARENT);
+    const HWND header = ListView_GetHeader(hwnd_);
+    for (int column = 0; column < kColumnCount; ++column) {
+        RECT cell{};
+        if (!Header_GetItemRect(header, column, &cell)) {
+            continue;
+        }
+        RECT text{row.left + cell.left + metrics.padding, row.top,
+                  row.left + cell.right - metrics.padding, row.bottom};
+        const int cellState = SaveDC(dc);
+        IntersectClipRect(dc, row.left + cell.left, row.top, row.left + cell.right, row.bottom);
+        if (column == 0) {
+            const int iconLeft = row.left + scale(10); // clear of the accent bar
+            text.left = iconLeft + thumbSize_ + metrics.padding;
+            const int image = wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) != nullptr
+                ? kImageBlank
+                : typeImage(entry);
+            ImageList_Draw(icons_, image, dc, iconLeft,
+                           row.top + (row.bottom - row.top - thumbSize_) / 2, ILD_TRANSPARENT);
+            // drawThumbnail positions itself from LVIR_ICON; shift the origin so it lands on the icon.
+            POINT origin{};
+            OffsetViewportOrgEx(dc, iconLeft - icon.left, 0, &origin);
+            drawThumbnail(draw, icon);
+            SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
+        }
+        const std::wstring value = cellText(entry, column);
+        SetTextColor(dc, column == 0 ? theme_.text : theme_.textMuted);
+        DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
+                      (kColumns[column].format == LVCFMT_RIGHT ? DT_RIGHT : DT_LEFT));
+        RestoreDC(dc, cellState);
+    }
+    RestoreDC(dc, saved);
+}
+
+void FileList::drawTile(const NMCUSTOMDRAW& draw)
+{
+    const int index = static_cast<int>(draw.dwItemSpec);
+    RECT bounds{};
+    RECT icon{};
+    RECT label{};
+    if (index < 0 || static_cast<size_t>(index) >= entries_.size() || !itemCell(index, bounds) ||
+        !ListView_GetItemRect(hwnd_, index, &icon, LVIR_ICON) ||
+        !ListView_GetItemRect(hwnd_, index, &label, LVIR_LABEL)) {
+        return;
+    }
+    const FileEntry& entry = entries_[static_cast<size_t>(index)];
+    const Metrics metrics = scaledMetrics(dpi_);
+    const HDC dc = draw.hdc;
+    const int saved = SaveDC(dc);
+
+    const UINT state = ListView_GetItemState(hwnd_, index, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
+    const bool selected = (state & LVIS_SELECTED) != 0;
+    const bool dropTarget = (state & LVIS_DROPHILITED) != 0;
+    const bool listFocused = GetFocus() == hwnd_;
+    const bool ring = dropTarget || (listFocused && (state & LVIS_FOCUSED) != 0);
+
+    // Hover draws no box; only selection and drag targets do.
+    fillRect(dc, bounds, theme_.bg);
+    COLORREF fill = theme_.bg;
+    if (selected) {
+        fill = listFocused ? theme_.selection : theme_.selectionInactive;
+    } else if (dropTarget) {
+        fill = theme_.selection;
+    }
+    if (fill != theme_.bg || ring) {
+        roundRect(dc, bounds, metrics.cornerRadius, fill, ring ? theme_.accent : fill, metrics.focusRingWidth);
+    }
+
+    const int image = wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) != nullptr
+        ? kImageBlank
+        : typeImage(entry);
+    const bool below = mode_ <= ViewMode::Medium; // name under the icon, otherwise beside it
+    RECT art{};
+    art.left = below ? icon.left + (icon.right - icon.left - iconPx_) / 2 : bounds.left + metrics.padding;
+    art.top = below ? icon.top + (icon.bottom - icon.top - iconPx_) / 2
+                    : bounds.top + (bounds.bottom - bounds.top - iconPx_) / 2;
+    art.right = art.left + iconPx_;
+    art.bottom = art.top + iconPx_;
+    ImageList_Draw(modeIcons_, image, dc, art.left, art.top, ILD_TRANSPARENT);
+    drawThumbnail(draw, art);
+
+    const auto lit = glow_.find(index);
+    const float strength = lit == glow_.end() ? 0.0f : lit->second;
+    const COLORREF faintTeal = blend(theme_.text, theme_.accent, 55);
+    RECT text{bounds.left + metrics.padding, label.top, bounds.right - metrics.padding, label.bottom};
+    if (!below) {
+        text.left = art.right + metrics.padding;
+        text.top = bounds.top;
+        text.bottom = bounds.bottom;
+    }
+    SelectObject(dc, uiFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, blend(theme_.text, faintTeal, static_cast<int>(strength * 100.0f)));
+    DrawTextW(dc, entry.name.c_str(), static_cast<int>(entry.name.size()), &text,
+              DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
+                  (below ? DT_CENTER | DT_TOP : DT_LEFT | DT_VCENTER));
+    RestoreDC(dc, saved);
+}
+
+// Fades the hovered name in and the others out, by the time that really passed.
+void FileList::stepGlow()
+{
+    const ULONGLONG now = GetTickCount64();
+    BOOL animate = TRUE; // false when the user has turned animations off in Windows
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+    const float step = animate ? static_cast<float>(now - glowTick_) / kGlowMs : 1.0f;
+    glowTick_ = now;
+
+    bool moving = false;
+    for (auto it = glow_.begin(); it != glow_.end();) {
+        const float target = it->first == hotRow_ ? 1.0f : 0.0f;
+        float& value = it->second;
+        value = target > value ? std::min(value + step, target) : std::max(value - step, target);
+        invalidateRow(it->first);
+        moving = moving || value != target;
+        it = value == 0.0f && target == 0.0f ? glow_.erase(it) : std::next(it);
+    }
+    if (!moving) {
+        KillTimer(hwnd_, kGlowTimer);
+    }
+}
+
+void FileList::drawMessage(HDC dc, const wchar_t* text, bool fill)
+{
+    RECT area{};
+    GetClientRect(hwnd_, &area);
+    if (mode_ == ViewMode::Details) {
+        area.top += scaledMetrics(dpi_).listHeaderHeight;
+    }
+    const int saved = SaveDC(dc);
+    if (fill) {
+        fillRect(dc, area, theme_.bg);
+    }
+    SelectObject(dc, uiFont_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, theme_.textMuted);
+    DrawTextW(dc, text, -1, &area, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+    RestoreDC(dc, saved);
+}
+
+bool FileList::itemCell(int row, RECT& cell) const
+{
+    if (!ListView_GetItemRect(hwnd_, row, &cell, LVIR_BOUNDS)) {
+        return false;
+    }
+    // Small icons and List report bounds that can be narrower than the column.
+    if (mode_ == ViewMode::Small) {
+        cell.right = cell.left + LOWORD(ListView_GetItemSpacing(hwnd_, TRUE));
+    } else if (mode_ == ViewMode::List) {
+        cell.right = cell.left + ListView_GetColumnWidth(hwnd_, 0);
+    }
+    return true;
+}
+
+void FileList::invalidateRow(int row)
+{
+    RECT rect{};
+    if (row >= 0 && row < ListView_GetItemCount(hwnd_) && itemCell(row, rect)) {
+        InvalidateRect(hwnd_, &rect, FALSE);
+    }
+}
+
+void FileList::setHotRow(int row)
+{
+    if (row != hotRow_) {
+        invalidateRow(hotRow_);
+        hotRow_ = row;
+        invalidateRow(hotRow_);
+        if (mode_ != ViewMode::Details) {
+            if (row >= 0) {
+                glow_.try_emplace(row, 0.0f);
+            }
+            glowTick_ = GetTickCount64();
+            SetTimer(hwnd_, kGlowTimer, USER_TIMER_MINIMUM, nullptr);
+        }
+    }
+}
+
+void FileList::updateHotRow()
+{
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    const bool over = WindowFromPoint(cursor) == hwnd_;
+    ScreenToClient(hwnd_, &cursor);
+    setHotRow(over ? rowAtClient(cursor) : -1);
+}
+
+void FileList::setHeaderHot(HWND header, int item)
+{
+    if (item == headerHot_) {
+        return;
+    }
+    for (const int changed : {headerHot_, item}) {
+        RECT rect{};
+        if (changed >= 0 && Header_GetItemRect(header, changed, &rect)) {
+            InvalidateRect(header, &rect, FALSE);
+        }
+    }
+    headerHot_ = item;
+}
+
+void FileList::paintHeader(HWND header)
+{
+    PAINTSTRUCT paint{};
+    const HDC screen = BeginPaint(header, &paint);
+    RECT client{};
+    GetClientRect(header, &client);
+    const HDC dc = CreateCompatibleDC(screen);
+    const HBITMAP buffer = CreateCompatibleBitmap(screen, client.right, client.bottom);
+    const int saved = SaveDC(dc);
+    SelectObject(dc, buffer);
+    SetBkMode(dc, TRANSPARENT);
+
+    const Metrics metrics = scaledMetrics(dpi_);
+    const int line = metrics.focusRingWidth; // 1 px, scaled
+    fillRect(dc, client, theme_.surface);
+    for (int i = 0; i < kColumnCount; ++i) {
+        RECT item{};
+        if (!Header_GetItemRect(header, i, &item)) {
+            continue;
+        }
+        if (i == headerPressed_ || i == headerHot_) {
+            fillRect(dc, item, i == headerPressed_ ? theme_.selectionInactive : theme_.hover);
+        }
+        const RECT divider{item.right - line, item.top + metrics.padding, item.right,
+                           item.bottom - metrics.padding};
+        fillRect(dc, divider, blend(theme_.surface, theme_.border, 70));
+
+        RECT text{item.left + (i == 0 ? scale(10) : metrics.padding), item.top,
+                  item.right - metrics.padding, item.bottom};
+        const bool right = kColumns[i].format == LVCFMT_RIGHT;
+        SetTextColor(dc, theme_.textMuted);
+        if (i == static_cast<int>(sortSpec_.column)) {
+            // Chevron sits on the side opposite the text alignment, so the two never overlap.
+            RECT arrow = text;
+            if (right) {
+                arrow.right = arrow.left + metrics.iconPixelSize;
+                text.left = arrow.right;
+            } else {
+                arrow.left = arrow.right - metrics.iconPixelSize;
+                text.right = arrow.left;
+            }
+            const HGDIOBJ old = SelectObject(dc, chevronFont_);
+            SetTextColor(dc, theme_.accent);
+            DrawTextW(dc, sortSpec_.direction == SortDirection::Asc ? L"\xE70E" : L"\xE70D", 1, &arrow,
+                      DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            SelectObject(dc, old);
+            SetTextColor(dc, theme_.textMuted);
+        }
+        SelectObject(dc, uiFont_);
+        DrawTextW(dc, kColumns[i].title, -1, &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
+                      (right ? DT_RIGHT : DT_LEFT));
+    }
+    const RECT bottom{client.left, client.bottom - line, client.right, client.bottom};
+    fillRect(dc, bottom, theme_.border);
+
+    BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
+    RestoreDC(dc, saved);
+    DeleteObject(buffer);
+    DeleteDC(dc);
+    EndPaint(header, &paint);
+}
+
+LRESULT CALLBACK FileList::headerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                      UINT_PTR subclassId, DWORD_PTR refData)
+{
+    auto* self = reinterpret_cast<FileList*>(refData);
+    switch (message) {
+    case HDM_LAYOUT: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        auto* layout = reinterpret_cast<HDLAYOUT*>(lParam);
+        const int height = scaledMetrics(self->dpi_).listHeaderHeight;
+        layout->pwpos->cy = height;
+        layout->prc->top = height;
+        return result;
+    }
+    case WM_ERASEBKGND:
+        return 1; // paintHeader covers everything
+    case WM_PAINT:
+        self->paintHeader(hwnd);
+        return 0;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN: {
+        HDHITTESTINFO hit{};
+        hit.pt = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        SendMessageW(hwnd, HDM_HITTEST, 0, reinterpret_cast<LPARAM>(&hit));
+        const int item = hit.flags == HHT_ONHEADER ? hit.iItem : -1; // dividers don't highlight
+        self->setHeaderHot(hwnd, item);
+        if (message == WM_LBUTTONDOWN) {
+            self->headerPressed_ = item;
+            InvalidateRect(hwnd, nullptr, FALSE);
+        } else {
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+            TrackMouseEvent(&track);
+        }
+        break;
+    }
+    case WM_LBUTTONUP:
+    case WM_CAPTURECHANGED:
+        self->headerPressed_ = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        break;
+    case WM_MOUSELEAVE:
+        self->setHeaderHot(hwnd, -1);
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, &FileList::headerProc, subclassId);
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+void FileList::notifySelection()
+{
+    if (!onSelectionChanged) {
+        return;
+    }
+    const int first = loadState_ == LoadState::Idle ? ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED) : -1;
+    const bool single = first >= 0 && ListView_GetNextItem(hwnd_, first, LVNI_SELECTED) < 0;
+    const bool valid = single && static_cast<size_t>(first) < entries_.size();
+    onSelectionChanged(valid ? &entries_[static_cast<size_t>(first)] : nullptr);
+}
+
+void FileList::sortBy(int column)
+{
+    if (column < 0 || column >= kColumnCount) {
+        return;
+    }
+    const auto clicked = static_cast<SortColumn>(column);
+    SortSpec spec{clicked, SortDirection::Asc, sortSpec_.foldersFirst};
+    if (clicked == sortSpec_.column && sortSpec_.direction == SortDirection::Asc) {
+        spec.direction = SortDirection::Desc;
+    }
+    applySort(spec);
+}
+
+void FileList::applySort(SortSpec spec)
+{
+    sortSpec_ = spec;
+    hotRow_ = -1;
+    glow_.clear();
+    sortEntries(entries_, sortSpec_);
+    // shortcut: selection is cleared on sort, since rows move; keep it by path if users miss it.
+    ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+    updateHeaderArrows();
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    requestVisible();
+    notifySelection();
+    if (onSortChanged) {
+        onSortChanged(sortSpec_);
+    }
+}
+
+void FileList::updateHeaderArrows()
+{
+    const HWND header = ListView_GetHeader(hwnd_);
+    const int current = static_cast<int>(sortSpec_.column);
+    for (int i = 0; i < kColumnCount; ++i) {
+        HDITEMW item{};
+        item.mask = HDI_FORMAT;
+        Header_GetItem(header, i, &item);
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == current) {
+            item.fmt |= sortSpec_.direction == SortDirection::Asc ? HDF_SORTUP : HDF_SORTDOWN;
+        }
+        Header_SetItem(header, i, &item);
+    }
+}
+
+void FileList::beginDrag(int item)
+{
+    if (loadState_ != LoadState::Idle) {
+        return;
+    }
+    // Dragging an unselected row drags just that row, as Explorer does.
+    if (item >= 0 && (ListView_GetItemState(hwnd_, item, LVIS_SELECTED) & LVIS_SELECTED) == 0) {
+        ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+        ListView_SetItemState(hwnd_, item, LVIS_SELECTED, LVIS_SELECTED);
+    }
+    const std::vector<Path> paths = selectedPaths();
+    if (paths.empty()) {
+        return;
+    }
+    dragging_ = true;
+    const DWORD effect = platform::DragSource::startDrag(paths);
+    dragging_ = false;
+    setDropRow(-1);
+    if (onDragFinished) {
+        onDragFinished(effect);
+    }
+}
+
+void FileList::releaseDropTarget()
+{
+    if (dropTarget_ != nullptr) {
+        dropTarget_->detach();
+        dropTarget_->Release();
+        dropTarget_ = nullptr;
+    }
+}
+
+int FileList::folderRowAt(POINT screen) const
+{
+    if (loadState_ != LoadState::Idle) {
+        return -1;
+    }
+    POINT client = screen;
+    ScreenToClient(hwnd_, &client);
+    LVHITTESTINFO info{};
+    info.pt = client;
+    const int row = ListView_HitTest(hwnd_, &info);
+    if (row < 0 || (info.flags & LVHT_ONITEM) == 0 || static_cast<size_t>(row) >= entries_.size()) {
+        return -1;
+    }
+    return entries_[static_cast<size_t>(row)].isDirectory ? row : -1;
+}
+
+void FileList::setDropRow(int row)
+{
+    if (row == dropRow_) {
+        return;
+    }
+    if (dropRow_ >= 0) {
+        ListView_SetItemState(hwnd_, dropRow_, 0, LVIS_DROPHILITED);
+    }
+    dropRow_ = row;
+    if (dropRow_ >= 0) {
+        ListView_SetItemState(hwnd_, dropRow_, LVIS_DROPHILITED, LVIS_DROPHILITED);
+    }
+}
+
+int FileList::rowAtClient(POINT client) const
+{
+    LVHITTESTINFO info{};
+    info.pt = client;
+    const int row = mode_ == ViewMode::Details ? ListView_SubItemHitTest(hwnd_, &info)
+                                               : ListView_HitTest(hwnd_, &info);
+    if (row < 0 || (info.flags & LVHT_ONITEM) == 0 || static_cast<size_t>(row) >= entries_.size()) {
+        return -1;
+    }
+    return row;
+}
+
+void FileList::activateAt(POINT client)
+{
+    if (loadState_ != LoadState::Idle) {
+        return; // these rows are not the folder being opened
+    }
+    const int row = rowAtClient(client);
+    if (row < 0) {
+        return; // empty space does nothing
+    }
+    ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+    ListView_SetItemState(hwnd_, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    activateSelected(); // the same path Enter uses
+}
+
+void FileList::openInNewTabAt(POINT client)
+{
+    if (loadState_ != LoadState::Idle) {
+        return;
+    }
+    const int row = rowAtClient(client);
+    if (row >= 0 && entries_[static_cast<size_t>(row)].isDirectory && onOpenInNewTab) {
+        onOpenInNewTab(entries_[static_cast<size_t>(row)]);
+    }
+}
+
+void FileList::activateSelected()
+{
+    if (loadState_ != LoadState::Idle) {
+        return;
+    }
+    int index = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED | LVNI_SELECTED);
+    if (index < 0) {
+        index = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED);
+    }
+    if (index >= 0 && onActivate) {
+        onActivate(entries_[static_cast<size_t>(index)]);
+    }
+}
+
+LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                        UINT_PTR subclassId, DWORD_PTR refData)
+{
+    auto* self = reinterpret_cast<FileList*>(refData);
+    switch (message) {
+    case WM_MOUSEMOVE: {
+        self->setHotRow(self->rowAtClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&track);
+        break;
+    }
+    case WM_SETREDRAW: {
+        const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (wParam != FALSE) {
+            self->updateHotRow(); // the list counts as hidden while redraw is off
+        }
+        return result;
+    }
+    case WM_MOUSELEAVE:
+        self->setHotRow(-1);
+        break;
+    case WM_TIMER:
+        if (wParam == kGlowTimer) {
+            self->stepGlow();
+            return 0;
+        }
+        break;
+    case WM_MOUSEWHEEL:
+    case WM_VSCROLL:
+    case WM_HSCROLL: {
+        // Scrolling moves rows under a still cursor.
+        const LRESULT scrolled = DefSubclassProc(hwnd, message, wParam, lParam);
+        self->updateHotRow();
+        return scrolled;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        InvalidateRect(hwnd, nullptr, FALSE); // selection color depends on focus
+        break;
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN) {
+            self->activateSelected();
+            return 0;
+        }
+        if (wParam == VK_BACK) {
+            if (self->onUp) {
+                self->onUp();
+            }
+            return 0;
+        }
+        if (wParam == VK_F3) {
+            if (self->onTogglePreview) {
+                self->onTogglePreview();
+            }
+            return 0;
+        }
+        if (wParam == 'A' && GetKeyState(VK_CONTROL) < 0) {
+            ListView_SetItemState(hwnd, -1, LVIS_SELECTED, LVIS_SELECTED);
+            return 0;
+        }
+        break;
+    case WM_MBUTTONUP:
+        self->openInNewTabAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+        return 0;
+    case WM_XBUTTONUP: {
+        const WORD button = GET_XBUTTON_WPARAM(wParam);
+        if (button == XBUTTON1 && self->onBack) {
+            self->onBack();
+        } else if (button == XBUTTON2 && self->onForward) {
+            self->onForward();
+        }
+        return TRUE;
+    }
+    case WM_CHAR:
+        // Swallow the characters our keys produce so the list doesn't beep or type-search them.
+        if (wParam == L'\r' || wParam == L'\b' || wParam == 0x01) {
+            return 0;
+        }
+        if (wParam >= L' ') {
+            const ULONGLONG now = GetTickCount64();
+            if (now - self->typedAt_ > 1000) {
+                self->typed_.clear();
+            }
+            self->typedAt_ = now;
+            self->typed_ += static_cast<wchar_t>(wParam);
+        }
+        break;
+    case WM_NCDESTROY:
+        self->releaseDropTarget();
+        RemoveWindowSubclass(hwnd, &FileList::subclassProc, subclassId);
+        self->hwnd_ = nullptr;
+        ImageList_Destroy(self->icons_);
+        ImageList_Destroy(self->spacer_);
+        ImageList_Destroy(self->wideSpacer_);
+        self->wideSpacer_ = nullptr;
+        if (self->modeIcons_ != nullptr) {
+            ImageList_Destroy(self->modeIcons_);
+        }
+        self->spacer_ = nullptr;
+        self->modeIcons_ = nullptr;
+        DeleteObject(self->uiFont_);
+        DeleteObject(self->chevronFont_);
+        self->icons_ = nullptr;
+        self->uiFont_ = nullptr;
+        self->chevronFont_ = nullptr;
+        break;
+    default:
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+} // namespace fc::ui
