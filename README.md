@@ -46,6 +46,26 @@ and press Ctrl+Shift+I to build the index. Otherwise search walks the folders.
 
 To use the dark theme, put `theme=dark` in `%APPDATA%\FileCrawler\settings.ini` and restart.
 
+## Performance (informal tests)
+
+![FileCrawler vs File Explorer](docs/benchmark.png)
+
+| Test (lower is better) | FileCrawler | File Explorer | Difference |
+|---|---|---|---|
+| Open a folder with 50,000 files | 256 ms | 1006 ms | 3.9× faster |
+| Memory | about 2 MB | about 97 MB | about 50× less |
+| CPU time to open `System32` | 0.16 s | 1.36 s | 8.5× less |
+
+> **Note:** these are not benchmark scores and should not be strongly trusted. A person ran them by hand, on one PC, with very few runs.
+
+### How each test was done
+
+- **Speed:** a PowerShell script pressed Enter on a typed folder path and timed until the window stopped changing. The folder held 50,000 empty `.txt` files. Values are the middle of 3 runs (FileCrawler: 249, 257, 256 ms; Explorer: 986, 1095, 1006 ms).
+- **Memory:** Task Manager, "Memory (active private working set)", with `C:\Windows\System32` open. `explorer.exe` also runs the taskbar and desktop, so Explorer's value is only the increase after opening its window. One run.
+- **CPU:** CPU time used by each app's process over a 20-second window while opening `C:\Windows\System32`. One run.
+
+Earlier speed attempts on `System32` gave much slower times (FileCrawler 5.7 s, Explorer 3.3 s, one run each). The cause was not confirmed.
+
 ## License
 
 _Placeholder_
