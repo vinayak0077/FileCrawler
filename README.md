@@ -48,7 +48,7 @@ To use the dark theme, put `theme=dark` in `%APPDATA%\FileCrawler\settings.ini` 
 
 ## Performance (informal tests)
 
-#FileCrawler vs File Explorer
+FileCrawler vs File Explorer
 
 | Test (lower is better) | FileCrawler | File Explorer | Difference |
 |---|---|---|---|
