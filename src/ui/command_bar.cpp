@@ -22,6 +22,12 @@ constexpr UINT_PTR kClickTimer = 1;
 constexpr int kCrawlerIconSize = 24; // at 96 DPI
 constexpr UINT_PTR kFadeTimer = 2;
 constexpr float kFadeMs = 300.0f;
+constexpr int kDetailsView = 5;
+// View menu ids of the Group by submenu, clear of the view ids 1..6.
+constexpr UINT kGroupFirst = 11; // None, Name, Date modified, Type, Size
+constexpr UINT kGroupLast = 15;
+constexpr UINT kGroupAsc = 16;
+constexpr UINT kGroupDesc = 17;
 
 struct ButtonDef {
     const wchar_t* glyph;
@@ -56,6 +62,30 @@ void drawLabel(HDC dc, HFONT font, const wchar_t* text, RECT r, UINT align, COLO
     SelectObject(dc, font);
     SetTextColor(dc, color);
     DrawTextW(dc, text, -1, &r, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+}
+
+// Owner-draws every item, including submenu items; dwItemData indexes texts.
+void makeOwnerDraw(HMENU menu, auto& texts)
+{
+    const int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+        wchar_t text[64]{};
+        GetMenuStringW(menu, i, text, static_cast<int>(std::size(text)), MF_BYPOSITION);
+        texts.emplace_back(text);
+
+        MENUITEMINFOW info{};
+        info.cbSize = sizeof(info);
+        info.fMask = MIIM_FTYPE | MIIM_SUBMENU;
+        GetMenuItemInfoW(menu, i, TRUE, &info);
+        const HMENU sub = info.hSubMenu;
+        info.fMask = MIIM_FTYPE | MIIM_DATA;
+        info.fType |= MFT_OWNERDRAW;
+        info.dwItemData = static_cast<ULONG_PTR>(texts.size() - 1);
+        SetMenuItemInfoW(menu, i, TRUE, &info);
+        if (sub) {
+            makeOwnerDraw(sub, texts);
+        }
+    }
 }
 
 } // namespace
@@ -539,83 +569,129 @@ void CommandBar::activate(int index)
     }
 }
 
-void CommandBar::showSortMenu()
+void CommandBar::appendSortItems(HMENU menu, UINT base) const
 {
-    // Menu ids are 1 + enum value, so they map straight back to SortColumn and SortDirection.
-    HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, 1, L"Name");
-    AppendMenuW(menu, MF_STRING, 2, L"Size");
-    AppendMenuW(menu, MF_STRING, 3, L"Modified");
-    AppendMenuW(menu, MF_STRING, 4, L"Type");
+    AppendMenuW(menu, MF_STRING, base + 1, L"Name");
+    AppendMenuW(menu, MF_STRING, base + 2, L"Size");
+    AppendMenuW(menu, MF_STRING, base + 3, L"Modified");
+    AppendMenuW(menu, MF_STRING, base + 4, L"Type");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, 5, L"Ascending");
-    AppendMenuW(menu, MF_STRING, 6, L"Descending");
-    CheckMenuRadioItem(menu, 1, 4, 1 + static_cast<UINT>(sortSpec_.column), MF_BYCOMMAND);
-    CheckMenuRadioItem(menu, 5, 6, 5 + static_cast<UINT>(sortSpec_.direction), MF_BYCOMMAND);
+    AppendMenuW(menu, MF_STRING, base + 5, L"Ascending");
+    AppendMenuW(menu, MF_STRING, base + 6, L"Descending");
+    CheckMenuRadioItem(menu, base + 1, base + 4, base + 1 + static_cast<UINT>(sortSpec_.column), MF_BYCOMMAND);
+    CheckMenuRadioItem(menu, base + 5, base + 6, base + 5 + static_cast<UINT>(sortSpec_.direction), MF_BYCOMMAND);
+}
 
-    const int id = trackMenu(menu, kSortIndex);
-    if (id == 0) {
+void CommandBar::applySort(int choice)
+{
+    if (choice < 1 || choice > 6) {
         return;
     }
-    if (id <= 4) {
-        sortSpec_.column = static_cast<fc::SortColumn>(id - 1);
+    if (choice <= 4) {
+        sortSpec_.column = static_cast<fc::SortColumn>(choice - 1);
     } else {
-        sortSpec_.direction = static_cast<fc::SortDirection>(id - 5);
+        sortSpec_.direction = static_cast<fc::SortDirection>(choice - 5);
     }
     if (onSort) {
         onSort(sortSpec_);
     }
 }
 
-void CommandBar::showViewMenu()
+void CommandBar::appendViewItems(HMENU menu, UINT base) const
 {
-    // Menu ids are 1 + ViewMode value.
+    // Menu ids are base + 1 + ViewMode value.
     constexpr const wchar_t* kViews[] = {
         L"Extra large icons\tCtrl+Shift+1", L"Large icons\tCtrl+Shift+2",
         L"Medium icons\tCtrl+Shift+3",      L"Small icons\tCtrl+Shift+4",
         L"List\tCtrl+Shift+5",              L"Details\tCtrl+Shift+6",
     };
-    HMENU menu = CreatePopupMenu();
     for (UINT i = 0; i < std::size(kViews); ++i) {
-        AppendMenuW(menu, MF_STRING, i + 1, kViews[i]);
+        AppendMenuW(menu, MF_STRING, base + 1 + i, kViews[i]);
     }
-    CheckMenuRadioItem(menu, 1, static_cast<UINT>(std::size(kViews)), 1 + viewMode_, MF_BYCOMMAND);
+    CheckMenuRadioItem(menu, base + 1, base + static_cast<UINT>(std::size(kViews)),
+                       base + 1 + static_cast<UINT>(viewMode_), MF_BYCOMMAND);
+}
 
+void CommandBar::applyView(int choice)
+{
+    if (choice >= 1 && choice <= 6 && onView) {
+        onView(choice - 1);
+    }
+}
+
+void CommandBar::showSortMenu()
+{
+    HMENU menu = CreatePopupMenu();
+    appendSortItems(menu, 0);
+    applySort(trackMenu(menu, kSortIndex));
+}
+
+void CommandBar::showViewMenu()
+{
+    HMENU menu = CreatePopupMenu();
+    appendViewItems(menu, 0);
+    appendGroupMenu(menu);
     const int id = trackMenu(menu, kViewIndex);
-    if (id != 0 && onView) {
-        onView(id - 1);
+    applyView(id); // ignores the group ids
+    applyGroup(id);
+}
+
+void CommandBar::appendGroupMenu(HMENU menu) const
+{
+    HMENU sub = CreatePopupMenu();
+    if (!sub) {
+        return;
+    }
+    constexpr const wchar_t* kGroups[] = {L"None", L"Name", L"Date modified", L"Type", L"Size"};
+    for (UINT i = 0; i < std::size(kGroups); ++i) {
+        AppendMenuW(sub, MF_STRING, kGroupFirst + i, kGroups[i]);
+    }
+    CheckMenuRadioItem(sub, kGroupFirst, kGroupLast, kGroupFirst + static_cast<UINT>(groupBy_), MF_BYCOMMAND);
+    AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
+    const UINT order = groupBy_ == 0 ? MF_GRAYED : 0u; // no order without groups
+    AppendMenuW(sub, MF_STRING | order, kGroupAsc, L"Ascending");
+    AppendMenuW(sub, MF_STRING | order, kGroupDesc, L"Descending");
+    CheckMenuRadioItem(sub, kGroupAsc, kGroupDesc, kGroupAsc + static_cast<UINT>(groupDirection_), MF_BYCOMMAND);
+
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    const UINT enabled = viewMode_ == kDetailsView ? 0u : MF_GRAYED;
+    if (!AppendMenuW(menu, MF_POPUP | enabled, reinterpret_cast<UINT_PTR>(sub), L"Group by")) {
+        DestroyMenu(sub); // not owned by the parent menu
+    }
+}
+
+void CommandBar::applyGroup(int id)
+{
+    const UINT choice = static_cast<UINT>(id);
+    if (choice < kGroupFirst || choice > kGroupDesc || !onGroup) {
+        return;
+    }
+    if (choice <= kGroupLast) {
+        onGroup(static_cast<int>(choice - kGroupFirst), groupDirection_);
+    } else {
+        onGroup(groupBy_, static_cast<int>(choice - kGroupAsc));
     }
 }
 
 int CommandBar::trackMenu(HMENU menu, int button)
 {
-    // Hand every item to drawMenuItem, keeping its check state.
-    menuText_.clear();
-    const int count = GetMenuItemCount(menu);
-    for (int i = 0; i < count; ++i) {
-        wchar_t text[64]{};
-        GetMenuStringW(menu, i, text, static_cast<int>(std::size(text)), MF_BYPOSITION);
-        menuText_.emplace_back(text);
+    POINT at{rects_[button].left, rects_[button].bottom};
+    ClientToScreen(hwnd_, &at);
+    return showMenu(menu, at);
+}
 
-        MENUITEMINFOW info{};
-        info.cbSize = sizeof(info);
-        info.fMask = MIIM_FTYPE;
-        GetMenuItemInfoW(menu, i, TRUE, &info);
-        info.fMask = MIIM_FTYPE | MIIM_DATA;
-        info.fType |= MFT_OWNERDRAW;
-        info.dwItemData = static_cast<ULONG_PTR>(i);
-        SetMenuItemInfoW(menu, i, TRUE, &info);
-    }
+int CommandBar::showMenu(HMENU menu, POINT at)
+{
+    menuText_.clear();
+    makeOwnerDraw(menu, menuText_);
 
     HBRUSH background = CreateSolidBrush(theme_.surface);
     MENUINFO menuInfo{};
     menuInfo.cbSize = sizeof(menuInfo);
-    menuInfo.fMask = MIM_BACKGROUND;
+    menuInfo.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
     menuInfo.hbrBack = background;
     SetMenuInfo(menu, &menuInfo);
 
-    POINT at{rects_[button].left, rects_[button].bottom};
-    ClientToScreen(hwnd_, &at);
     const int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NOANIMATION, at.x, at.y, 0, hwnd_, nullptr);
     DestroyMenu(menu);
     DeleteObject(background);
@@ -665,7 +741,9 @@ void CommandBar::drawMenuItem(const DRAWITEMSTRUCT& item) const
         SetDCBrushColor(dc, theme_.border);
         FillRect(dc, &line, dcBrush);
     } else {
-        if (item.itemState & ODS_SELECTED) {
+        const bool disabled = (item.itemState & (ODS_GRAYED | ODS_DISABLED)) != 0;
+        const COLORREF muted = blend(theme_.textMuted, theme_.surface, 40);
+        if ((item.itemState & ODS_SELECTED) && !disabled) {
             const RECT pill{r.left + m.gap, r.top, r.right - m.gap, r.bottom};
             fillRound(dc, pill, m.cornerRadius, theme_.hover);
         }
@@ -680,9 +758,9 @@ void CommandBar::drawMenuItem(const DRAWITEMSTRUCT& item) const
         }
         const size_t tab = text.find(L'\t');
         const RECT area{r.left + m.padding * 4, r.top, r.right - m.padding * 2, r.bottom};
-        drawLabel(dc, uiFont_, text.substr(0, tab).c_str(), area, DT_LEFT, theme_.text);
+        drawLabel(dc, uiFont_, text.substr(0, tab).c_str(), area, DT_LEFT, disabled ? muted : theme_.text);
         if (tab != std::wstring::npos) {
-            drawLabel(dc, uiFont_, text.c_str() + tab + 1, area, DT_RIGHT, theme_.textMuted);
+            drawLabel(dc, uiFont_, text.c_str() + tab + 1, area, DT_RIGHT, disabled ? muted : theme_.textMuted);
         }
     }
     RestoreDC(dc, saved);

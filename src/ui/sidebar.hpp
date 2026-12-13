@@ -25,6 +25,9 @@ public:
     void setDpi(int dpi);
     void setCurrentPath(const fc::Path& path); // highlights the matching item
     void refreshDrives();                      // re-enumerates drives
+    void setPins(const std::wstring& joined);  // call after create()
+    void pin(const fc::Path& path);
+    std::function<void(const std::wstring&)> onPinsChanged;
     HWND handle() const { return hwnd_; }
 
     std::function<void(const fc::Path&)> onNavigate;
@@ -56,6 +59,10 @@ private:
     void invalidateItem(int index);
     void moveFocus(int direction);
     void navigateTo(int index);
+    bool addPin(const fc::Path& path);
+    void rebuildPins();
+    void savePins();
+    void unpinMenu(LPARAM lParam);
 
     HWND hwnd_ = nullptr;
     Theme theme_ = Theme::dark();
@@ -65,6 +72,8 @@ private:
     HFONT headerFont_ = nullptr;
     std::vector<Item> items_;
     size_t quickCount_ = 0;
+    size_t knownCount_ = 0;
+    std::vector<fc::Path> pins_;
     fc::Path currentPath_;
     int selected_ = -1;
     int hot_ = -1;

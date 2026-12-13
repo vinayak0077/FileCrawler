@@ -1,6 +1,9 @@
 #include "platform/file_ops.hpp"
 
 #include <shellapi.h>
+#include <cstddef>
+#include <string>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
 
@@ -82,13 +85,60 @@ HRESULT queueItems(IFileOperation* fileOp, const FileOp& op, IShellItem* destina
     return S_OK;
 }
 
+// Puts each recorded item back where it came from (Move/Delete) or under its old name (Rename).
+// Never overwrites: a taken name is left to the shell's own conflict prompt. Items that can no
+// longer be found (gone from the Recycle Bin, moved again, folder deleted) are skipped and counted.
+// Returns S_FALSE when nothing could be queued.
+HRESULT queueUndo(IFileOperation* fileOp, const FileOp& op, size_t& skipped)
+{
+    size_t queued = 0;
+    for (const UndoItem& entry : op.undo) {
+        const size_t slash = entry.from.find_last_of(L"\\/");
+        if (slash == Path::npos || slash == 0 || entry.now.empty()) {
+            ++skipped;
+            continue;
+        }
+        Path folder = entry.from.substr(0, slash);
+        if (folder.size() == 2 && folder[1] == L':') {
+            folder += L'\\'; // drive root
+        }
+        const std::wstring name = entry.from.substr(slash + 1);
+
+        ComPtr<IShellItem> now;
+        SFGAOF attributes = 0;
+        if (FAILED(SHCreateItemFromIDList(reinterpret_cast<PCIDLIST_ABSOLUTE>(entry.now.data()),
+                                          IID_PPV_ARGS(now.GetAddressOf()))) ||
+            FAILED(now->GetAttributes(SFGAO_VALIDATE, &attributes))) { // SFGAO_VALIDATE: item must still exist
+            ++skipped;
+            continue;
+        }
+        HRESULT hr = S_OK;
+        if (op.undoOf == FileOpKind::Rename) {
+            hr = fileOp->RenameItem(now.Get(), name.c_str(), nullptr);
+        } else {
+            ComPtr<IShellItem> parent;
+            hr = SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(parent.GetAddressOf()));
+            if (SUCCEEDED(hr)) {
+                hr = fileOp->MoveItem(now.Get(), parent.Get(), name.c_str(), nullptr);
+            }
+        }
+        if (FAILED(hr)) {
+            ++skipped;
+        } else {
+            ++queued;
+        }
+    }
+    return queued > 0 ? S_OK : S_FALSE;
+}
+
 Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
 {
-    const bool needsSources = op.kind != FileOpKind::NewFolder;
+    const bool needsSources = op.kind != FileOpKind::NewFolder && op.kind != FileOpKind::Undo;
     const bool needsDestination = op.kind == FileOpKind::Copy || op.kind == FileOpKind::Move ||
                                   op.kind == FileOpKind::NewFolder;
     const bool needsName = op.kind == FileOpKind::Rename || op.kind == FileOpKind::NewFolder;
-    if ((needsSources && op.sources.empty()) || (needsDestination && op.destination.empty()) ||
+    if ((needsSources && op.sources.empty()) || (op.kind == FileOpKind::Undo && op.undo.empty()) ||
+        (needsDestination && op.destination.empty()) ||
         (needsName && op.newName.empty())) {
         return Fail(ErrorCode::InvalidArgument, L"The file operation is incomplete");
     }
@@ -127,9 +177,11 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
     DWORD cookie = 0;
     const bool advised = SUCCEEDED(fileOp->Advise(sink.Get(), &cookie));
 
-    hr = queueItems(fileOp.Get(), op, destination.Get());
+    size_t skipped = 0;
+    hr = op.kind == FileOpKind::Undo ? queueUndo(fileOp.Get(), op, skipped)
+                                     : queueItems(fileOp.Get(), op, destination.Get());
     BOOL aborted = FALSE;
-    if (SUCCEEDED(hr)) {
+    if (hr == S_OK) { // S_FALSE: nothing could be queued
         hr = fileOp->PerformOperations();
         fileOp->GetAnyOperationsAborted(&aborted);
     }
@@ -145,6 +197,13 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
     }
     if (aborted) {
         return Fail(ErrorCode::Cancelled, L"The operation was cancelled");
+    }
+    if (skipped > 0) {
+        const std::wstring message =
+            std::to_wstring(skipped) +
+            L" item(s) could not be restored. They were moved or deleted again, are no longer in "
+            L"the Recycle Bin, or their folder is gone.";
+        return Fail(ErrorCode::NotFound, message.c_str());
     }
     job.percent = 100;
     return Ok();

@@ -41,6 +41,7 @@ add_executable(FileCrawler WIN32
     ${FC_UI_SOURCES}
 )
 fc_configure(FileCrawler)
+target_link_libraries(FileCrawler PRIVATE runtimeobject)
 # Project Crawler runs the script that sits next to the exe.
 add_custom_command(TARGET FileCrawler POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
     ${PROJECT_SOURCE_DIR}/project_crawler.py $<TARGET_FILE_DIR:FileCrawler>)

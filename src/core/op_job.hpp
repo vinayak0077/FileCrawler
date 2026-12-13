@@ -2,7 +2,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
+#include "core/file_op.hpp"
 #include "core/result.hpp"
 
 namespace fc {
@@ -13,6 +15,7 @@ struct OpJob {
     std::atomic<bool> cancel{false};
     std::atomic<uint32_t> percent{0};
     Result<void> result = Ok();
+    std::vector<UndoItem> undo; // worker appends each successful Delete/Rename/Move; read after JOB_DONE
 };
 
 } // namespace fc

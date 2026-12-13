@@ -175,6 +175,136 @@ std::wstring typeOf(const FileEntry& entry)
     return type + L" File";
 }
 
+constexpr uint64_t kTicksPerDay = 864000000000ULL;
+
+// Days since 1601-01-01 (a Monday) for a local time.
+int dayNumber(const SYSTEMTIME& local)
+{
+    FILETIME time{};
+    if (!SystemTimeToFileTime(&local, &time)) {
+        return 0;
+    }
+    const uint64_t ticks = (static_cast<uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    return static_cast<int>(ticks / kTicksPerDay);
+}
+
+struct Today {
+    SYSTEMTIME local{};
+    int day = 0;
+    int weekStart = 0;
+};
+
+Today readToday()
+{
+    Today today;
+    GetLocalTime(&today.local);
+    today.day = dayNumber(today.local);
+    DWORD first = 0; // 0 = Monday
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IFIRSTDAYOFWEEK | LOCALE_RETURN_NUMBER,
+                    reinterpret_cast<LPWSTR>(&first), sizeof(first) / sizeof(wchar_t));
+    today.weekStart = today.day - (today.day % 7 - static_cast<int>(first) + 7) % 7;
+    return today;
+}
+
+// Groups are ordered by rank, then by label.
+struct GroupKey {
+    int rank = 0;
+    std::wstring label;
+};
+
+GroupKey dateGroup(uint64_t ticks, const Today& today)
+{
+    const FILETIME fileTime{static_cast<DWORD>(ticks & 0xFFFFFFFFu), static_cast<DWORD>(ticks >> 32)};
+    SYSTEMTIME utc{};
+    SYSTEMTIME local{};
+    if (ticks == 0 || !FileTimeToSystemTime(&fileTime, &utc) ||
+        !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local)) {
+        return {0, L"Unknown date"};
+    }
+    const int day = dayNumber(local);
+    const int monthsAgo = (today.local.wYear - local.wYear) * 12 + today.local.wMonth - local.wMonth;
+    if (day > today.day) return {9, L"In the future"};
+    if (day == today.day) return {8, L"Today"};
+    if (day == today.day - 1) return {7, L"Yesterday"};
+    if (day >= today.weekStart) return {6, L"Earlier this week"};
+    if (day >= today.weekStart - 7) return {5, L"Last week"};
+    if (monthsAgo == 0) return {4, L"Earlier this month"};
+    if (monthsAgo == 1) return {3, L"Last month"};
+    if (local.wYear == today.local.wYear) return {2, L"Earlier this year"};
+    return {1, L"A long time ago"};
+}
+
+GroupKey sizeGroup(const FileEntry& entry)
+{
+    constexpr uint64_t kKb = 1024;
+    constexpr uint64_t kMb = kKb * 1024;
+    constexpr uint64_t kGb = kMb * 1024;
+    if (entry.isDirectory) return {0, L"Folders"}; // folder sizes are not known
+    if (entry.size == 0) return {1, L"Empty"};
+    if (entry.size < 16 * kKb) return {2, L"Tiny (under 16 KB)"};
+    if (entry.size < kMb) return {3, L"Small (16 KB - 1 MB)"};
+    if (entry.size < 128 * kMb) return {4, L"Medium (1 - 128 MB)"};
+    if (entry.size < kGb) return {5, L"Large (128 MB - 1 GB)"};
+    if (entry.size < 4 * kGb) return {6, L"Huge (1 - 4 GB)"};
+    return {7, L"Gigantic (over 4 GB)"};
+}
+
+GroupKey groupKey(const FileEntry& entry, GroupBy by, const Today& today)
+{
+    switch (by) {
+    case GroupBy::Name: {
+        const wchar_t first = entry.name.empty() ? L' ' : entry.name.front();
+        if (std::iswdigit(first)) return {1, L"0 - 9"};
+        if (std::iswalpha(first)) return {2, std::wstring(1, static_cast<wchar_t>(std::towupper(first)))};
+        return {0, L"Other"};
+    }
+    case GroupBy::Modified:
+        return dateGroup(entry.modified, today);
+    case GroupBy::Type:
+        return {entry.isDirectory ? 0 : 1, typeOf(entry)};
+    case GroupBy::Size:
+        return sizeGroup(entry);
+    case GroupBy::None:
+        break;
+    }
+    return {};
+}
+
+// Reorders already sorted entries by group and puts a header row (empty path) before each group.
+void groupRows(std::vector<FileEntry>& entries, GroupBy by, SortDirection direction)
+{
+    const Today today = readToday();
+    std::vector<std::pair<GroupKey, size_t>> keys;
+    keys.reserve(entries.size());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        keys.emplace_back(groupKey(entries[i], by, today), i);
+    }
+    const auto compare = [](const GroupKey& a, const GroupKey& b) {
+        return a.rank != b.rank ? a.rank - b.rank : _wcsicmp(a.label.c_str(), b.label.c_str());
+    };
+    // Stable, so the column sort still orders the rows inside each group.
+    std::stable_sort(keys.begin(), keys.end(), [&](const auto& a, const auto& b) {
+        const int order = compare(a.first, b.first);
+        return direction == SortDirection::Asc ? order < 0 : order > 0;
+    });
+
+    std::vector<FileEntry> rows;
+    rows.reserve(entries.size());
+    for (size_t begin = 0; begin < keys.size();) {
+        size_t end = begin + 1;
+        while (end < keys.size() && compare(keys[begin].first, keys[end].first) == 0) {
+            ++end;
+        }
+        FileEntry header{};
+        header.name = keys[begin].first.label + L" (" + std::to_wstring(end - begin) + L")";
+        rows.push_back(std::move(header));
+        for (; begin < end; ++begin) {
+            rows.push_back(std::move(entries[keys[begin].second]));
+        }
+    }
+    entries = std::move(rows);
+}
+
 bool wantsThumbnail(const FileEntry& entry)
 {
     if (entry.isDirectory) {
@@ -270,12 +400,16 @@ void roundRect(HDC dc, const RECT& rect, int radius, COLORREF fill, COLORREF out
 }
 
 // First entry at or after start (wrapping) whose name begins with prefix, ignoring case; -1 if none.
-int findByPrefix(const std::vector<FileEntry>& entries, const std::wstring& prefix, int start)
+int findByPrefix(const std::vector<FileEntry>& entries, const std::wstring& prefix, int start,
+                 bool skipHeaders = false)
 {
     const int count = static_cast<int>(entries.size());
     const int length = static_cast<int>(prefix.size());
     for (int step = 0; step < count && length > 0; ++step) {
         const int i = (std::max(start, 0) + step) % count;
+        if (skipHeaders && entries[static_cast<size_t>(i)].path.empty()) {
+            continue;
+        }
         const std::wstring& name = entries[static_cast<size_t>(i)].name;
         if (static_cast<int>(name.size()) >= length &&
             CompareStringOrdinal(name.c_str(), length, prefix.c_str(), length, TRUE) == CSTR_EQUAL) {
@@ -295,6 +429,8 @@ Result<void> FileList::create(HWND parent, HINSTANCE instance)
     check[1].name = L"Project";
     assert(findByPrefix(check, L"pro", 0) == 1 && findByPrefix(check, L"a", 1) == 0);
     assert(findByPrefix(check, L"x", 0) == -1);
+    groupRows(check, GroupBy::Name, SortDirection::Desc);
+    assert(check.size() == 4 && check[0].name == L"P (1)" && check[3].name == L"apple");
 #endif
     hwnd_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
                             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP |
@@ -387,11 +523,12 @@ void FileList::setListing(const Listing& listing)
 {
     loadState_ = LoadState::Idle; // new rows replace whatever was pending
     entries_ = listing.entries;
+    hasHeaders_ = false;
     folder_ = listing.folder;
     dropRow_ = -1;
     hotRow_ = -1;
     glow_.clear();
-    sortEntries(entries_, sortSpec_);
+    arrange();
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
     // LVSICF_NOSCROLL is only valid in Details and List.
     ListView_SetItemCountEx(hwnd_, static_cast<int>(entries_.size()),
@@ -405,7 +542,8 @@ void FileList::setViewMode(ViewMode mode)
     if (hwnd_ == nullptr || mode == mode_) {
         return;
     }
-    if (mode_ == ViewMode::Details) {
+    const bool wasDetails = mode_ == ViewMode::Details;
+    if (wasDetails) {
         nameWidth_ = ListView_GetColumnWidth(hwnd_, 0);
     }
     mode_ = mode;
@@ -435,6 +573,9 @@ void FileList::setViewMode(ViewMode mode)
     }
     if (old != nullptr) {
         ImageList_Destroy(old);
+    }
+    if (group_ != GroupBy::None && (wasDetails || mode == ViewMode::Details)) {
+        regroup(); // add or remove the header rows
     }
     InvalidateRect(hwnd_, nullptr, TRUE);
     requestVisible();
@@ -478,7 +619,9 @@ std::vector<int> FileList::selectedIndices() const
     }
     for (int index = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED); index >= 0;
          index = ListView_GetNextItem(hwnd_, index, LVNI_SELECTED)) {
-        indices.push_back(index);
+        if (!isHeader(index)) {
+            indices.push_back(index);
+        }
     }
     return indices;
 }
@@ -498,7 +641,7 @@ std::wstring FileList::selectedName() const
     if (index < 0) {
         index = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED);
     }
-    return index >= 0 && static_cast<size_t>(index) < entries_.size()
+    return index >= 0 && static_cast<size_t>(index) < entries_.size() && !isHeader(index)
         ? entries_[static_cast<size_t>(index)].name : std::wstring();
 }
 
@@ -527,7 +670,7 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
 
         const std::wstring name(selectedName);
         for (int i = 0; i < count && !name.empty(); ++i) {
-            if (_wcsicmp(entries_[static_cast<size_t>(i)].name.c_str(), name.c_str()) == 0) {
+            if (!isHeader(i) && _wcsicmp(entries_[static_cast<size_t>(i)].name.c_str(), name.c_str()) == 0) {
                 ListView_SetItemState(hwnd_, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
                 ListView_SetSelectionMark(hwnd_, i);
                 ListView_EnsureVisible(hwnd_, i, FALSE);
@@ -568,6 +711,11 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
     }
     case LVN_ITEMCHANGED: {
         const auto* change = reinterpret_cast<NMLISTVIEW*>(header);
+        if (hasHeaders_ && (change->uNewState & LVIS_SELECTED) != 0) {
+            // iItem -1 means every row (Ctrl+A).
+            deselectHeaders(change->iItem < 0 ? 0 : change->iItem,
+                            change->iItem < 0 ? static_cast<int>(entries_.size()) - 1 : change->iItem);
+        }
         if ((change->uChanged & LVIF_STATE) != 0 &&
             ((change->uOldState ^ change->uNewState) & LVIS_SELECTED) != 0) {
             notifySelection();
@@ -586,12 +734,17 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
             prefix.resize(1);
         }
         const int focused = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED);
-        result = findByPrefix(entries_, prefix, prefix.size() == 1 ? focused + 1 : focused);
+        result = findByPrefix(entries_, prefix, prefix.size() == 1 ? focused + 1 : focused, hasHeaders_);
         return true;
     }
-    case LVN_ODSTATECHANGED:
+    case LVN_ODSTATECHANGED: {
+        const auto* range = reinterpret_cast<NMLVODSTATECHANGE*>(header);
+        if (hasHeaders_ && (range->uNewState & LVIS_SELECTED) != 0) {
+            deselectHeaders(range->iFrom, range->iTo); // Shift+click and Shift+arrows
+        }
         notifySelection();
         return true;
+    }
     case NM_CUSTOMDRAW: {
         auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(header);
         switch (draw->nmcd.dwDrawStage) {
@@ -676,16 +829,17 @@ void FileList::fillDispInfo(NMLVDISPINFOW& info)
         return;
     }
     const FileEntry& entry = entries_[static_cast<size_t>(item.iItem)];
+    const bool groupHeader = isHeader(item.iItem);
 
     if ((item.mask & LVIF_IMAGE) != 0 && item.iSubItem == 0) {
         const bool hasThumbnail = wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) != nullptr;
-        item.iImage = hasThumbnail ? kImageBlank : typeImage(entry);
+        item.iImage = hasThumbnail || groupHeader ? kImageBlank : typeImage(entry);
     }
 
     if ((item.mask & LVIF_TEXT) == 0 || item.cchTextMax <= 0) {
         return;
     }
-    const std::wstring text = cellText(entry, item.iSubItem);
+    const std::wstring text = groupHeader && item.iSubItem != 0 ? std::wstring() : cellText(entry, item.iSubItem);
     wcsncpy_s(item.pszText, static_cast<size_t>(item.cchTextMax), text.c_str(), _TRUNCATE);
 }
 
@@ -790,6 +944,20 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
     const Metrics metrics = scaledMetrics(dpi_);
     const HDC dc = draw.hdc;
     const int saved = SaveDC(dc);
+
+    if (isHeader(index)) {
+        fillRect(dc, row, theme_.bg);
+        SetBkMode(dc, TRANSPARENT);
+        SelectObject(dc, uiFont_);
+        SetTextColor(dc, theme_.accent);
+        RECT text{row.left + scale(10), row.top, row.right - metrics.padding, row.bottom};
+        DrawTextW(dc, entry.name.c_str(), static_cast<int>(entry.name.size()), &text,
+                  DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        const RECT line{row.left + scale(10), row.bottom - metrics.focusRingWidth, row.right, row.bottom};
+        fillRect(dc, line, theme_.border);
+        RestoreDC(dc, saved);
+        return;
+    }
 
     // Ask the control: CDIS_SELECTED in uItemState is unreliable with LVS_SHOWSELALWAYS.
     const UINT state = ListView_GetItemState(hwnd_, index, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
@@ -1163,7 +1331,7 @@ void FileList::applySort(SortSpec spec)
     sortSpec_ = spec;
     hotRow_ = -1;
     glow_.clear();
-    sortEntries(entries_, sortSpec_);
+    arrange();
     // shortcut: selection is cleared on sort, since rows move; keep it by path if users miss it.
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
     updateHeaderArrows();
@@ -1172,6 +1340,63 @@ void FileList::applySort(SortSpec spec)
     notifySelection();
     if (onSortChanged) {
         onSortChanged(sortSpec_);
+    }
+}
+
+void FileList::arrange()
+{
+    if (hasHeaders_) {
+        std::erase_if(entries_, [](const FileEntry& entry) { return entry.path.empty(); });
+        hasHeaders_ = false;
+    }
+    sortEntries(entries_, sortSpec_);
+    if (group_ != GroupBy::None && mode_ == ViewMode::Details && !entries_.empty()) {
+        groupRows(entries_, group_, groupDirection_);
+        hasHeaders_ = true;
+    }
+}
+
+void FileList::setGroup(GroupBy by, SortDirection direction)
+{
+    if (hwnd_ == nullptr || (by == group_ && direction == groupDirection_)) {
+        return;
+    }
+    group_ = by;
+    groupDirection_ = direction;
+    if (mode_ == ViewMode::Details) {
+        regroup();
+    }
+}
+
+void FileList::regroup()
+{
+    hotRow_ = -1;
+    dropRow_ = -1;
+    // Rows move, so the selection is cleared, as on sort.
+    ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
+    arrange();
+    ListView_SetItemCountEx(hwnd_, static_cast<int>(entries_.size()), 0);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+    requestVisible();
+    notifySelection();
+}
+
+bool FileList::headerAtClient(POINT client) const
+{
+    if (!hasHeaders_) {
+        return false;
+    }
+    LVHITTESTINFO info{};
+    info.pt = client;
+    return isHeader(ListView_SubItemHitTest(hwnd_, &info));
+}
+
+void FileList::deselectHeaders(int from, int to)
+{
+    for (int i = from; i <= to; ++i) {
+        if (isHeader(i)) {
+            ListView_SetItemState(hwnd_, i, 0, LVIS_SELECTED);
+        }
     }
 }
 
@@ -1259,7 +1484,8 @@ int FileList::rowAtClient(POINT client) const
     info.pt = client;
     const int row = mode_ == ViewMode::Details ? ListView_SubItemHitTest(hwnd_, &info)
                                                : ListView_HitTest(hwnd_, &info);
-    if (row < 0 || (info.flags & LVHT_ONITEM) == 0 || static_cast<size_t>(row) >= entries_.size()) {
+    if (row < 0 || (info.flags & LVHT_ONITEM) == 0 || static_cast<size_t>(row) >= entries_.size() ||
+        isHeader(row)) {
         return -1;
     }
     return row;
@@ -1290,6 +1516,44 @@ void FileList::openInNewTabAt(POINT client)
     }
 }
 
+bool FileList::showContextMenu(POINT screen)
+{
+    if (loadState_ != LoadState::Idle || !onContextMenu) {
+        return true;
+    }
+    int row = -1;
+    if (screen.x == -1 && screen.y == -1) { // Shift+F10 or the Menu key
+        row = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED | LVNI_SELECTED);
+        if (row < 0) {
+            row = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED);
+        }
+        RECT item{};
+        if (row >= 0) {
+            ListView_EnsureVisible(hwnd_, row, FALSE);
+            ListView_GetItemRect(hwnd_, row, &item, LVIR_LABEL);
+        }
+        screen = {item.left, item.bottom};
+        ClientToScreen(hwnd_, &screen);
+    } else {
+        POINT client = screen;
+        ScreenToClient(hwnd_, &client);
+        RECT area;
+        GetClientRect(hwnd_, &area);
+        if (!PtInRect(&area, client)) {
+            return false;
+        }
+        row = rowAtClient(client);
+        if (row < 0) {
+            ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+        } else if (!(ListView_GetItemState(hwnd_, row, LVIS_SELECTED) & LVIS_SELECTED)) {
+            ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
+            ListView_SetItemState(hwnd_, row, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+        }
+    }
+    onContextMenu(screen, row >= 0 ? &entries_[static_cast<size_t>(row)] : nullptr);
+    return true;
+}
+
 void FileList::activateSelected()
 {
     if (loadState_ != LoadState::Idle) {
@@ -1309,6 +1573,16 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
 {
     auto* self = reinterpret_cast<FileList*>(refData);
     switch (message) {
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+        // A click on a group header does nothing: no selection change, no drag.
+        if (self->headerAtClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            SetFocus(hwnd);
+            return 0;
+        }
+        break;
     case WM_MOUSEMOVE: {
         self->setHotRow(self->rowAtClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
@@ -1364,7 +1638,26 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
             ListView_SetItemState(hwnd, -1, LVIS_SELECTED, LVIS_SELECTED);
             return 0;
         }
+        if (self->hasHeaders_ && (wParam == VK_UP || wParam == VK_DOWN || wParam == VK_HOME ||
+                                  wParam == VK_PRIOR || wParam == VK_NEXT)) {
+            const LRESULT moved = DefSubclassProc(hwnd, message, wParam, lParam);
+            const int focused = ListView_GetNextItem(hwnd, -1, LVNI_FOCUSED);
+            if (self->isHeader(focused)) {
+                // One more step gets past it: groups are never empty. Row 0 can only go down.
+                const bool up = (wParam == VK_UP || wParam == VK_PRIOR) && focused > 0;
+                DefSubclassProc(hwnd, message, up ? VK_UP : VK_DOWN, lParam);
+            }
+            return moved;
+        }
         break;
+    case WM_CONTEXTMENU:
+        if (reinterpret_cast<HWND>(wParam) != hwnd) {
+            return 0; // the column header
+        }
+        if (self->showContextMenu({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)})) {
+            return 0;
+        }
+        break; // the scrollbar keeps its own menu
     case WM_MBUTTONUP:
         self->openInNewTabAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         return 0;

@@ -1,10 +1,12 @@
 #pragma once
 
 #include <windows.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 
 #include <atomic>
 #include <cstdint>
+#include <utility>
 
 #include "core/op_job.hpp"
 #include "platform/messages.hpp"
@@ -44,13 +46,13 @@ public:
     HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
 
     HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return checkCancel(); }
-    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem* from, LPCWSTR, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
     HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return checkCancel(); }
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* from, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
     HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return checkCancel(); }
     HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return checkCancel(); }
-    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem*, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* from, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return checkCancel(); }
     HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
 
@@ -69,6 +71,30 @@ public:
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
 
 private:
+    // Never fails the operation. A permanent delete has no resulting item, so it records nothing.
+    HRESULT record(HRESULT hr, IShellItem* from, IShellItem* now)
+    {
+        if (FAILED(hr) || from == nullptr || now == nullptr) {
+            return S_OK;
+        }
+        PWSTR path = nullptr;
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(from->GetDisplayName(SIGDN_FILESYSPATH, &path)) &&
+            SUCCEEDED(SHGetIDListFromObject(now, &pidl))) {
+            try {
+                const auto* bytes = reinterpret_cast<const unsigned char*>(pidl);
+                UndoItem item;
+                item.from = path;
+                item.now.assign(bytes, bytes + ILGetSize(pidl));
+                job_.undo.push_back(std::move(item));
+            } catch (...) { // out of memory: this item just can't be undone
+            }
+        }
+        CoTaskMemFree(pidl);
+        CoTaskMemFree(path);
+        return S_OK;
+    }
+
     HRESULT checkCancel() const { return job_.cancel.load() ? E_ABORT : S_OK; }
 
     OpJob& job_;

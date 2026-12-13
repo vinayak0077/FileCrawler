@@ -17,6 +17,9 @@
 #include "ui/tab_strip.hpp"
 #include "ui/theme.hpp"
 
+struct IContextMenu2;
+struct IContextMenu3;
+
 namespace fc::ui {
 
 // WM_COMMAND ids shared by the toolbar buttons and the accelerators.
@@ -36,6 +39,7 @@ inline constexpr int kCommandCancelSearch = 113;
 inline constexpr int kCommandBuildIndex = 114;
 inline constexpr int kCommandSettings = 115;
 inline constexpr int kCommandCrawlerSettings = 116; // the ProjectCrawler row in Settings > Tools
+inline constexpr int kCommandUndo = 117;
 // Posted to the main window when the Project Crawler script has finished.
 inline constexpr UINT kMapDoneMessage = WM_APP + 0x200;
 
@@ -68,6 +72,8 @@ public:
     bool settingsVisible() const { return settingsVisible_; }
     void showTools(); // opens Settings on its Tools section
     void applyWindowChrome(const Theme& theme);
+    // Set only while the shell's "more options" menu is open, so its menu messages reach it.
+    void setShellMenu(IContextMenu2* menu2, IContextMenu3* menu3) { shellMenu2_ = menu2; shellMenu3_ = menu3; }
 
     std::function<void(int)> onCommand;
     // The file list selection changed (MainWindow owns FileList::onSelectionChanged for the preview).
@@ -86,6 +92,7 @@ private:
     void updateFont();
     void applyDpi();
     void paintBackground(HDC dc) const;
+    bool forwardShellMenu(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) const;
 
     HWND hwnd_ = nullptr;
     IconButton backButton_;
@@ -94,6 +101,8 @@ private:
     IconButton settingsButton_; // fixed at the bottom of the sidebar
     RECT settingsStrip_{};
     HFONT font_ = nullptr;
+    IContextMenu2* shellMenu2_ = nullptr; // not owned
+    IContextMenu3* shellMenu3_ = nullptr; // not owned
     Theme theme_ = Theme::dark();
     Layout layout_{};
     bool previewVisible_ = false;

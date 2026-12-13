@@ -163,6 +163,96 @@ void Sidebar::refreshDrives()
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
+void Sidebar::setPins(const std::wstring& joined)
+{
+    pins_.clear();
+    for (size_t start = 0; start < joined.size();) {
+        size_t end = joined.find(L'|', start); // '|' can't occur in a Windows path
+        if (end == std::wstring::npos) end = joined.size();
+        addPin(joined.substr(start, end - start));
+        start = end + 1;
+    }
+    rebuildPins();
+}
+
+void Sidebar::pin(const fc::Path& path)
+{
+    if (!addPin(path)) return;
+    rebuildPins();
+    savePins();
+}
+
+bool Sidebar::addPin(const fc::Path& path)
+{
+    if (path.empty()) return false;
+    for (const fc::Path& p : pins_)
+        if (samePath(p, path)) return false;
+    for (size_t i = 0; i < knownCount_; ++i)
+        if (!items_[i].isHeader && samePath(items_[i].path, path)) return false;
+    pins_.push_back(path);
+    return true;
+}
+
+// No disk access here, so a missing or offline folder can't block.
+void Sidebar::rebuildPins()
+{
+    destroyIcons(knownCount_);
+    items_.resize(knownCount_);
+    for (const fc::Path& p : pins_) {
+        HICON icon = IconPack::load(L"folder_a", metrics_.iconPixelSize);
+        if (!icon) {
+            SHSTOCKICONINFO si{};
+            si.cbSize = sizeof(si);
+            if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &si))) icon = si.hIcon;
+        }
+        const fc::Path t = trimmed(p);
+        const size_t slash = t.find_last_of(L"\\/");
+        items_.push_back({false, slash == std::wstring::npos ? p : t.substr(slash + 1), p, icon, L"folder_a"});
+    }
+    quickCount_ = items_.size();
+    hot_ = pressed_ = -1;
+    focus_ = items_.size() > 1 ? 1 : -1;
+    refreshDrives();
+}
+
+void Sidebar::savePins()
+{
+    std::wstring joined;
+    for (const fc::Path& p : pins_) {
+        if (!joined.empty()) joined += L'|';
+        joined += p;
+    }
+    if (onPinsChanged) onPinsChanged(joined);
+}
+
+void Sidebar::unpinMenu(LPARAM lParam)
+{
+    POINT pt{static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))};
+    int index = focus_;
+    if (lParam == -1) { // Shift+F10 or Menu key
+        if (index < 0) return;
+        const RECT r = rowRect(index);
+        pt = {r.left + metrics_.padding, r.bottom};
+        ClientToScreen(hwnd_, &pt);
+    } else {
+        POINT client = pt;
+        ScreenToClient(hwnd_, &client);
+        index = hitTest(client.x, client.y);
+    }
+    const int pinIndex = index - static_cast<int>(knownCount_);
+    if (index < 0 || pinIndex < 0 || pinIndex >= static_cast<int>(pins_.size())) return;
+
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, 1, L"Unpin from Quick access");
+    const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (cmd != 1) return;
+    pins_.erase(pins_.begin() + pinIndex);
+    rebuildPins();
+    savePins();
+}
+
 void Sidebar::updateFonts()
 {
     if (uiFont_) DeleteObject(uiFont_);
@@ -193,7 +283,7 @@ void Sidebar::buildQuickAccess()
         if (!icon) icon = folderIcon(path);
         items_.push_back({false, k.label, path, icon, k.icon});
     }
-    quickCount_ = items_.size();
+    knownCount_ = quickCount_ = items_.size();
     focus_ = items_.size() > 1 ? 1 : -1;
 }
 
@@ -458,6 +548,9 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         setHot(hitTest(pt.x, pt.y));
         return 0;
     }
+    case WM_CONTEXTMENU:
+        unpinMenu(lParam);
+        return 0;
     case WM_GETDLGCODE:
         return DLGC_WANTARROWS;
     case WM_KEYDOWN:

@@ -30,13 +30,27 @@ public:
     void setEnabled(Command command, bool enabled);
     void setSortSpec(fc::SortSpec spec); // marks the current choice in the Sort menu
     void setViewMode(int mode) { viewMode_ = mode; } // marks the current choice in the View menu
+    void setGroup(int by, int direction) // marks the current choice in the Group by submenu
+    {
+        groupBy_ = by;
+        groupDirection_ = direction;
+    }
     HWND handle() const { return hwnd_; }
 
     void setCrawlerBusy(bool busy); // the logo turns teal while Project Crawler runs
 
+    int showMenu(HMENU menu, POINT screen); // themed popup; destroys the menu, returns the chosen id
+
+    // Items use ids base+1..base+6; pass (id - base) to the matching apply call.
+    void appendViewItems(HMENU menu, UINT base) const;
+    void appendSortItems(HMENU menu, UINT base) const;
+    void applyView(int choice);
+    void applySort(int choice);
+
     std::function<void(Command)> onCommand;
     std::function<void(fc::SortSpec)> onSort;
     std::function<void(int)> onView; // a ui::ViewMode value
+    std::function<void(int, int)> onGroup; // a ui::GroupBy value and a SortDirection value
     // The Project Crawler logo at the right end. A click is reported only once no second click follows.
     std::function<void()> onCrawlerClick;
     std::function<void()> onCrawlerDoubleClick;
@@ -55,6 +69,8 @@ private:
     void activate(int index);
     void showSortMenu();
     void showViewMenu();
+    void appendGroupMenu(HMENU menu) const;
+    void applyGroup(int id);
     int trackMenu(HMENU menu, int button); // shows a popup in theme colors, returns the chosen id
     void measureMenuItem(MEASUREITEMSTRUCT& item) const;
     void drawMenuItem(const DRAWITEMSTRUCT& item) const;
@@ -78,6 +94,8 @@ private:
     Metrics metrics_ = scaledMetrics(96);
     fc::SortSpec sortSpec_{};
     int viewMode_ = 5; // Details
+    int groupBy_ = 0;  // None
+    int groupDirection_ = 0; // Ascending
     std::vector<std::wstring> menuText_; // labels of the popup now open
     std::array<RECT, kButtonCount> rects_{};
     std::array<bool, kButtonCount> enabled_{true, true, true, true, true, true, true, true, true};

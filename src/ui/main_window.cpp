@@ -3,6 +3,7 @@
 
 #include <commctrl.h>
 #include <dbt.h>
+#include <shlobj.h>
 #include <dwmapi.h>
 
 #include <algorithm>
@@ -296,6 +297,26 @@ LRESULT CALLBACK MainWindow::windowProc(HWND hwnd, UINT message, WPARAM wParam, 
     return self->handleMessage(message, wParam, lParam);
 }
 
+bool MainWindow::forwardShellMenu(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) const
+{
+    if (!shellMenu2_) {
+        return false;
+    }
+    if ((message == WM_DRAWITEM && reinterpret_cast<const DRAWITEMSTRUCT*>(lParam)->CtlType != ODT_MENU) ||
+        (message == WM_MEASUREITEM && reinterpret_cast<const MEASUREITEMSTRUCT*>(lParam)->CtlType != ODT_MENU)) {
+        return false; // a control, not a menu
+    }
+    LRESULT value = 0;
+    const HRESULT hr = shellMenu3_
+        ? shellMenu3_->HandleMenuMsg2(message, wParam, lParam, &value)
+        : (message == WM_MENUCHAR ? E_NOTIMPL : shellMenu2_->HandleMenuMsg(message, wParam, lParam));
+    if (FAILED(hr)) {
+        return false;
+    }
+    result = message == WM_MENUCHAR ? value : (message == WM_INITMENUPOPUP ? 0 : TRUE);
+    return true;
+}
+
 LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
 {
     switch (message) {
@@ -316,10 +337,23 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         SetFocus(fileList_.handle());
         return 0;
     case WM_DRAWITEM: {
+        LRESULT forwarded = 0;
+        if (forwardShellMenu(message, wParam, lParam, forwarded)) {
+            return forwarded;
+        }
         const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
         if (item->hwndItem == toolButton_) {
             drawToolButton(*item);
             return TRUE;
+        }
+        break;
+    }
+    case WM_INITMENUPOPUP:
+    case WM_MEASUREITEM:
+    case WM_MENUCHAR: {
+        LRESULT forwarded = 0;
+        if (forwardShellMenu(message, wParam, lParam, forwarded)) {
+            return forwarded;
         }
         break;
     }

@@ -28,6 +28,8 @@ enum class LoadState { Idle, Pending, Loading };
 // Explorer's views, in menu and Ctrl+Shift+1..6 order.
 enum class ViewMode { ExtraLarge, Large, Medium, Small, List, Details };
 
+enum class GroupBy { None, Name, Modified, Type, Size };
+
 class FileList {
 public:
     FileList() = default;
@@ -40,6 +42,11 @@ public:
     void setTheme(const Theme& theme);
     void setViewMode(ViewMode mode);
     ViewMode viewMode() const { return mode_; }
+
+    // Group headers are shown in Details only; the choice is kept while another view is active.
+    void setGroup(GroupBy by, SortDirection direction);
+    GroupBy groupBy() const { return group_; }
+    SortDirection groupDirection() const { return groupDirection_; }
 
     void setListing(const Listing& listing);
     SortSpec sortSpec() const { return sortSpec_; }
@@ -84,6 +91,8 @@ public:
     std::function<void()> onTogglePreview;
     // Middle-click on a folder row. Valid during the call only.
     std::function<void(const FileEntry&)> onOpenInNewTab;
+    // Right-click, Shift+F10 or the Menu key. Screen point; nullptr is empty space. Valid during the call only.
+    std::function<void(POINT, const FileEntry*)> onContextMenu;
     // Mouse side buttons (XBUTTON1 / XBUTTON2).
     std::function<void()> onBack;
     std::function<void()> onForward;
@@ -93,8 +102,18 @@ private:
                                          UINT_PTR subclassId, DWORD_PTR refData);
     void fillDispInfo(NMLVDISPINFOW& info);
     void sortBy(int column);
+    void arrange(); // sorts entries_ and rebuilds the group header rows
+    void regroup();
+    bool isHeader(int row) const
+    {
+        return hasHeaders_ && row >= 0 && static_cast<size_t>(row) < entries_.size() &&
+               entries_[static_cast<size_t>(row)].path.empty(); // no real entry has an empty path
+    }
+    bool headerAtClient(POINT client) const;
+    void deselectHeaders(int from, int to);
     void updateHeaderArrows();
     void activateSelected();
+    bool showContextMenu(POINT screen); // false leaves WM_CONTEXTMENU to Windows
     int rowAtClient(POINT client) const;
     void activateAt(POINT client);
     void openInNewTabAt(POINT client);
@@ -123,6 +142,9 @@ private:
     HWND hwnd_ = nullptr;
     std::vector<FileEntry> entries_;
     SortSpec sortSpec_{};
+    GroupBy group_ = GroupBy::None;
+    SortDirection groupDirection_ = SortDirection::Asc;
+    bool hasHeaders_ = false;
     Path folder_;
     platform::DropTarget* dropTarget_ = nullptr;
     int dropRow_ = -1;

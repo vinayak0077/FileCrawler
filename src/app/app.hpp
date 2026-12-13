@@ -33,7 +33,7 @@ public:
     App(const App&) = delete;
     App& operator=(const App&) = delete;
 
-    Result<void> start(HINSTANCE instance, int showCommand);
+    Result<void> start(HINSTANCE instance, int showCommand, const Path& folder = {});
     int run();
     void navigateTo(Path path);
     void setTheme(const ui::Theme& theme); // applies only; toggleTheme() also saves
@@ -58,6 +58,7 @@ private:
     void goForward();
     void goUp();
     void openEntry(const FileEntry& entry);
+    void showContextMenu(POINT screen, const FileEntry* entry); // null entry = empty space
     void showError(const std::wstring& message, unsigned long win32 = 0);
     void updateNavigationState();
     void updateCommandState();
@@ -73,12 +74,14 @@ private:
     void refreshTabStrip();
 
     void copySelection(bool cut);
+    void copyAsPath();
     void paste();
     void deleteSelection();
     void renameSelection();
     void newFolder();
     void runOperation(FileOp op, const wchar_t* text);
     void finishOperation();
+    void undoLast();
     void dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination);
 
     void startSearch(const std::wstring& query);
@@ -100,6 +103,8 @@ private:
     HACCEL fileAccelerators_ = nullptr; // only translated while the file list has focus
     std::vector<Path> clipboard_;
     bool clipboardIsCut_ = false;
+    std::vector<UndoItem> undo_; // last Delete/Rename/Move only; empty = nothing to undo
+    FileOpKind undoKind_ = FileOpKind::Move;
     std::unique_ptr<RunningOp> running_;
     std::thread worker_;
     std::unique_ptr<SearchEngine> searchEngine_;

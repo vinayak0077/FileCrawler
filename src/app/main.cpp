@@ -1,5 +1,6 @@
 #include <windows.h>
 #include <commctrl.h>
+#include <shellapi.h>
 
 #include "app/app.hpp"
 #include "core/log.hpp"
@@ -21,10 +22,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 1;
     }
 
+    fc::Path folder;
+    int argc = 0;
+    if (wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc > 1) {
+            folder = argv[1];
+        }
+        LocalFree(argv);
+    }
+
     int exitCode = 0;
     {
         fc::app::App app;
-        if (auto started = app.start(instance, showCommand); !started.ok()) {
+        if (auto started = app.start(instance, showCommand, folder); !started.ok()) {
             fc::Log::error(started.error().message);
             exitCode = 1;
         } else {

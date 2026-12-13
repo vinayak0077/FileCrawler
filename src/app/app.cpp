@@ -7,9 +7,19 @@
 
 #include <cwchar>
 #include <cwctype>
+#include <functional>
 #include <iterator>
 #include <utility>
 #include <vector>
+#include <optional>
+#include <memory>
+#include <roapi.h>
+#include <windows.applicationmodel.datatransfer.h>
+#include <windows.storage.h>
+#include <wrl/client.h>
+#include <wrl/event.h>
+#include <wrl/implements.h>
+#include <wrl/wrappers/corewrappers.h>
 
 #include "platform/directory_reader.hpp"
 #include "platform/file_ops.hpp"
@@ -129,6 +139,96 @@ Path withoutTrailingSeparators(Path path)
     return path;
 }
 
+// Paths cannot contain quotes, so only trailing backslashes need doubling.
+std::wstring quoteArg(const Path& path)
+{
+    size_t slashes = 0;
+    while (slashes < path.size() && path[path.size() - 1 - slashes] == L'\\') {
+        ++slashes;
+    }
+    return L"\"" + path + std::wstring(slashes, L'\\') + L"\"";
+}
+
+bool isFile(const Path& path)
+{
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    return attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+Path expanded(const wchar_t* text)
+{
+    wchar_t buffer[MAX_PATH]{};
+    const DWORD length = ExpandEnvironmentStringsW(text, buffer, MAX_PATH);
+    return length > 0 && length <= MAX_PATH ? Path(buffer) : Path();
+}
+
+// Full path, so a program planted in the target folder is never run.
+Path systemFile(const wchar_t* name)
+{
+    wchar_t buffer[MAX_PATH]{};
+    const UINT length = GetSystemDirectoryW(buffer, MAX_PATH);
+    return length > 0 && length < MAX_PATH ? Path(buffer) + L"\\" + name : Path();
+}
+
+// Empty if VS Code is not installed.
+Path findCode()
+{
+    wchar_t command[1024]{};
+    DWORD bytes = sizeof(command);
+    if (RegGetValueW(HKEY_CLASSES_ROOT, L"Applications\\Code.exe\\shell\\open\\command", nullptr,
+                     RRF_RT_REG_SZ, nullptr, command, &bytes) == ERROR_SUCCESS && command[0] == L'"') {
+        if (const wchar_t* end = wcschr(command + 1, L'"')) {
+            const Path exe(static_cast<const wchar_t*>(command + 1), end);
+            if (isFile(exe)) {
+                return exe;
+            }
+        }
+    }
+    for (const wchar_t* candidate : {L"%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe",
+                                     L"%ProgramFiles%\\Microsoft VS Code\\Code.exe"}) {
+        const Path exe = expanded(candidate);
+        if (isFile(exe)) {
+            return exe;
+        }
+    }
+    return {};
+}
+
+bool launch(HWND owner, const Path& exe, const std::wstring& arguments, const Path& directory = {})
+{
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_FLAG_NO_UI;
+    info.hwnd = owner;
+    info.lpFile = exe.c_str();
+    info.lpParameters = arguments.c_str();
+    info.lpDirectory = directory.empty() ? nullptr : directory.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    return !exe.empty() && ShellExecuteExW(&info);
+}
+
+// The command-line folder as a full path, or C:\ if it is missing or not a folder.
+Path startFolder(const Path& requested)
+{
+    const DWORD size = requested.empty() ? 0 : GetFullPathNameW(requested.c_str(), 0, nullptr, nullptr);
+    if (size > 0) {
+        Path full(size, L'\0');
+        const DWORD length = GetFullPathNameW(requested.c_str(), size, full.data(), nullptr);
+        if (length > 0 && length < size) {
+            full.resize(length);
+            full = withoutTrailingSeparators(full);
+            if (full.size() == 2 && full[1] == L':') {
+                full += L'\\';
+            }
+            const DWORD attributes = GetFileAttributesW(full.c_str());
+            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                return full;
+            }
+        }
+    }
+    return L"C:\\";
+}
+
 // The user's Downloads folder (the one the sidebar entry points at), looked up once.
 bool isDownloadsFolder(const Path& folder)
 {
@@ -165,6 +265,431 @@ void restoreView(ui::FileList& list, Tab& tab)
     list.restoreView(view.topIndex, view.selectedName);
 }
 
+// Empty if the setting or the file is missing.
+std::wstring loadSetting(const wchar_t* key)
+{
+    if (const Path folder = settingsFolder(); !folder.empty()) {
+        if (auto settings = Settings::load(folder + L"\\settings.ini"); settings.ok()) {
+            return settings.value().get(key);
+        }
+    }
+    return {};
+}
+
+Result<void> saveSetting(const wchar_t* key, const std::wstring& value)
+{
+    const Path folder = settingsFolder();
+    if (folder.empty()) {
+        return Fail(ErrorCode::IoError, L"Cannot save settings: APPDATA is unavailable.", 0);
+    }
+    CreateDirectoryW(folder.c_str(), nullptr); // fails harmlessly if it exists
+    const Path file = folder + L"\\settings.ini";
+    Settings settings;
+    if (auto loaded = Settings::load(file); loaded.ok()) {
+        settings = std::move(loaded.value());
+    } else if (loaded.error().code != ErrorCode::NotFound) {
+        return loaded.error(); // don't overwrite settings we could not read
+    }
+    settings.set(key, value);
+    return settings.save(file);
+}
+
+// True if tar.exe can receive this text without losing characters.
+bool fitsAnsi(const std::wstring& text)
+{
+    if (GetACP() == CP_UTF8) {
+        return true;
+    }
+    BOOL lost = FALSE;
+    const int size = WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, text.c_str(), -1,
+                                         nullptr, 0, nullptr, &lost);
+    return size > 0 && !lost;
+}
+
+struct ZipJob {
+    HANDLE process;
+    Path zip;
+    std::function<void(DWORD)> done;
+};
+
+// Polls tar.exe from the UI thread; runs only while a job is active.
+void CALLBACK zipTimer(HWND window, UINT, UINT_PTR id, DWORD)
+{
+    auto* job = reinterpret_cast<ZipJob*>(id);
+    if (WaitForSingleObject(job->process, 0) == WAIT_TIMEOUT) {
+        return;
+    }
+    KillTimer(window, id);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(job->process, &exitCode);
+    CloseHandle(job->process);
+    if (exitCode != 0) {
+        DeleteFileW(job->zip.c_str()); // our own partial file
+    }
+    const auto done = std::move(job->done);
+    delete job;
+    done(exitCode);
+}
+
+Result<void> startZip(HWND window, const std::vector<Path>& items, const Path& clicked,
+                      std::function<void(DWORD)> done)
+{
+    const Path folder = clicked.substr(0, clicked.find_last_of(L"\\/") + 1);
+    std::wstring names;
+    for (const Path& item : items) {
+        if (item.compare(0, folder.size(), folder) != 0 ||
+            item.find_first_of(L"\\/", folder.size()) != Path::npos) {
+            return Fail(ErrorCode::IoError, L"Select items from one folder only.", 0);
+        }
+        const std::wstring name = item.substr(folder.size());
+        if (name.starts_with(L"@") || name.starts_with(L"-C")) {
+            return Fail(ErrorCode::IoError, L"tar cannot compress names starting with @ or -C.", 0);
+        }
+        names += L" " + quoteArg(name);
+    }
+    if (!fitsAnsi(folder + names)) {
+        return Fail(ErrorCode::IoError,
+                    L"Windows tar.exe cannot read some characters in these names or this folder path.", 0);
+    }
+
+    std::wstring stem = clicked.substr(folder.size());
+    if (const size_t dot = stem.rfind(L'.'); isFile(clicked) && dot != std::wstring::npos && dot > 0) {
+        stem.resize(dot);
+    }
+    // CREATE_NEW reserves a free name, so no existing file is ever overwritten.
+    std::wstring zipName;
+    Path zip;
+    for (int n = 1;; ++n) {
+        zipName = stem;
+        if (n > 1) {
+            zipName += L" (" + std::to_wstring(n) + L")";
+        }
+        zipName += L".zip";
+        zip = folder + zipName;
+        const HANDLE file = CreateFileW(zip.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            CloseHandle(file);
+            break;
+        }
+        const DWORD error = GetLastError();
+        if (GetFileAttributesW(zip.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return Fail(ErrorCode::IoError, L"Cannot create the ZIP file.", error);
+        }
+    }
+
+    const Path tar = systemFile(L"tar.exe");
+    std::wstring command = quoteArg(tar) + L" -a -c --options \"zip:hdrcharset=UTF-8\" -f " +
+                           quoteArg(zipName) + L" --" + names;
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (command.size() >= 32767 ||
+        !CreateProcessW(tar.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, folder.c_str(), &startup, &process)) {
+        const DWORD error = command.size() >= 32767 ? ERROR_FILENAME_EXCED_RANGE : GetLastError();
+        DeleteFileW(zip.c_str());
+        return Fail(ErrorCode::IoError, L"Cannot start tar.exe (too many items selected?).", error);
+    }
+    CloseHandle(process.hThread);
+
+    auto* job = new ZipJob{process.hProcess, zip, std::move(done)};
+    if (!SetTimer(window, reinterpret_cast<UINT_PTR>(job), 200, &zipTimer)) {
+        const DWORD error = GetLastError();
+        TerminateProcess(job->process, 1);
+        WaitForSingleObject(job->process, INFINITE);
+        CloseHandle(job->process);
+        DeleteFileW(zip.c_str());
+        delete job;
+        return Fail(ErrorCode::IoError, L"Cannot watch tar.exe.", error);
+    }
+    return Ok();
+}
+
+using Microsoft::WRL::Callback;
+using Microsoft::WRL::ClassicCom;
+using Microsoft::WRL::ComPtr;
+using Microsoft::WRL::Implements;
+using Microsoft::WRL::RuntimeClassFlags;
+using Microsoft::WRL::Wrappers::HStringReference;
+namespace dt = ABI::Windows::ApplicationModel::DataTransfer;
+namespace st = ABI::Windows::Storage;
+namespace fnd = ABI::Windows::Foundation;
+
+// Read-only list handed to DataPackage::SetStorageItems.
+class ShareItems final : public Microsoft::WRL::RuntimeClass<
+                             RuntimeClassFlags<Microsoft::WRL::WinRtClassicComMix>,
+                             fnd::Collections::IIterable<st::IStorageItem*>,
+                             fnd::Collections::IIterator<st::IStorageItem*>> {
+    InspectableClass(L"FileCrawler.ShareItems", BaseTrust)
+public:
+    std::vector<ComPtr<st::IStorageItem>> items;
+    size_t pos = 0;
+
+    HRESULT STDMETHODCALLTYPE First(fnd::Collections::IIterator<st::IStorageItem*>** iterator) override
+    {
+        pos = 0;
+        *iterator = this;
+        AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Current(st::IStorageItem** current) override
+    {
+        *current = pos < items.size() ? items[pos].Get() : nullptr;
+        if (!*current) {
+            return E_BOUNDS;
+        }
+        (*current)->AddRef();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_HasCurrent(boolean* hasCurrent) override
+    {
+        *hasCurrent = pos < items.size();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE MoveNext(boolean* hasCurrent) override
+    {
+        if (pos < items.size()) {
+            ++pos;
+        }
+        *hasCurrent = pos < items.size();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetMany(unsigned int capacity, st::IStorageItem** array, unsigned int* actual) override
+    {
+        unsigned int count = 0;
+        for (; count < capacity && pos + count < items.size(); ++count) {
+            array[count] = items[pos + count].Get();
+            array[count]->AddRef();
+        }
+        pos += count;
+        *actual = count;
+        return S_OK;
+    }
+};
+
+// Lives from the Share click until the share sheet has its data. The DataRequested handler holds it,
+// and remove_DataRequested in finishShare drops that handler, which frees everything.
+struct ShareState {
+    ComPtr<dt::IDataTransferManager> manager;
+    EventRegistrationToken token{};
+    ComPtr<st::IStorageFileStatics> files;
+    std::vector<Path> paths;
+    std::wstring title;
+    ComPtr<ShareItems> items;
+    ComPtr<dt::IDataRequest> request;
+    ComPtr<dt::IDataPackage> data;
+    ComPtr<dt::IDataRequestDeferral> deferral;
+};
+
+void finishShare(const std::shared_ptr<ShareState>& state, HRESULT hr)
+{
+    if (SUCCEEDED(hr) && state->data) {
+        hr = state->data->SetStorageItems(state->items.Get(), TRUE);
+    }
+    if (FAILED(hr) && state->request) {
+        state->request->FailWithDisplayText(HStringReference(L"FileCrawler could not share these files.").Get());
+    }
+    if (state->deferral) {
+        state->deferral->Complete();
+    }
+    state->manager->remove_DataRequested(state->token);
+}
+
+// Opens the files one at a time, so nothing runs in parallel and no locking is needed.
+void shareNext(std::shared_ptr<ShareState> state, size_t index)
+{
+    if (index == state->paths.size()) {
+        finishShare(state, S_OK);
+        return;
+    }
+    const Path& path = state->paths[index];
+    ComPtr<fnd::IAsyncOperation<st::StorageFile*>> operation;
+    HRESULT hr = state->files->GetFileFromPathAsync(
+        HStringReference(path.c_str(), static_cast<unsigned>(path.size())).Get(), &operation);
+    if (SUCCEEDED(hr)) {
+        hr = operation->put_Completed(
+            Callback<Implements<RuntimeClassFlags<ClassicCom>, fnd::IAsyncOperationCompletedHandler<st::StorageFile*>>>(
+                [state, index](fnd::IAsyncOperation<st::StorageFile*>* done, fnd::AsyncStatus status) -> HRESULT {
+                    ComPtr<st::IStorageFile> file;
+                    ComPtr<st::IStorageItem> item;
+                    HRESULT result = status == fnd::AsyncStatus::Completed ? done->GetResults(&file) : E_FAIL;
+                    if (SUCCEEDED(result)) {
+                        result = file.As(&item);
+                    }
+                    if (FAILED(result)) {
+                        finishShare(state, result);
+                        return S_OK;
+                    }
+                    state->items->items.push_back(item);
+                    shareNext(state, index + 1);
+                    return S_OK;
+                }).Get());
+    }
+    if (FAILED(hr)) {
+        finishShare(state, hr);
+    }
+}
+
+// Windows share sheet. Everything is created on click; nothing is kept after the sheet has its data.
+Result<void> shareItems(HWND owner, const std::vector<Path>& paths)
+{
+    if (paths.empty()) {
+        return Ok();
+    }
+    for (const Path& path : paths) {
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        const DWORD error = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+        if (error != 0 || (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            return Fail(ErrorCode::IoError, L"Only files can be shared: " + path, error);
+        }
+    }
+    const auto failed = [](HRESULT hr, const wchar_t* what) {
+        return Fail(ErrorCode::IoError, what, static_cast<unsigned long>(hr));
+    };
+
+    ComPtr<IDataTransferManagerInterop> interop;
+    HRESULT hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_ApplicationModel_DataTransfer_DataTransferManager).Get(),
+        IID_PPV_ARGS(&interop));
+    if (FAILED(hr)) {
+        return failed(hr, L"The share sheet is not available.");
+    }
+    auto state = std::make_shared<ShareState>();
+    hr = RoGetActivationFactory(HStringReference(RuntimeClass_Windows_Storage_StorageFile).Get(),
+                                IID_PPV_ARGS(&state->files));
+    if (SUCCEEDED(hr)) {
+        hr = interop->GetForWindow(owner, IID_PPV_ARGS(&state->manager));
+    }
+    if (FAILED(hr)) {
+        return failed(hr, L"Cannot start the share sheet.");
+    }
+    state->paths = paths;
+    state->title = paths[0].substr(paths[0].find_last_of(L"\\/") + 1);
+    state->items = Microsoft::WRL::Make<ShareItems>();
+
+    const auto handler = Callback<Implements<RuntimeClassFlags<ClassicCom>,
+        fnd::ITypedEventHandler<dt::DataTransferManager*, dt::DataRequestedEventArgs*>>>(
+        [state](dt::IDataTransferManager*, dt::IDataRequestedEventArgs* args) -> HRESULT {
+            ComPtr<dt::IDataPackagePropertySet> properties;
+            HRESULT result = args->get_Request(&state->request);
+            if (SUCCEEDED(result)) { result = state->request->GetDeferral(&state->deferral); }
+            if (SUCCEEDED(result)) { result = state->request->get_Data(&state->data); }
+            if (SUCCEEDED(result)) { result = state->data->get_Properties(&properties); }
+            if (SUCCEEDED(result)) {
+                result = properties->put_Title(
+                    HStringReference(state->title.c_str(), static_cast<unsigned>(state->title.size())).Get());
+            }
+            if (FAILED(result)) {
+                finishShare(state, result);
+            } else {
+                shareNext(state, 0);
+            }
+            return S_OK;
+        });
+    hr = state->manager->add_DataRequested(handler.Get(), &state->token);
+    if (SUCCEEDED(hr)) {
+        hr = interop->ShowShareUIForWindow(owner);
+        if (FAILED(hr)) {
+            state->manager->remove_DataRequested(state->token);
+        }
+    }
+    if (FAILED(hr)) {
+        return failed(hr, L"Cannot open the share sheet.");
+    }
+    return Ok();
+}
+
+// Classic shell menu. Tracked on the main window (see MainWindow::forwardShellMenu), so our owner-drawn
+// menus on the command bar are never involved.
+Result<void> showShellMenu(ui::MainWindow& window, const std::vector<Path>& paths, POINT at)
+{
+    if (paths.empty()) {
+        return Ok();
+    }
+    const HWND owner = window.handle();
+    const auto parentOf = [](const Path& path) { return path.substr(0, path.find_last_of(L"\\/")); };
+    const auto failed = [](HRESULT hr, const std::wstring& what) {
+        return Fail(ErrorCode::IoError, what, static_cast<unsigned long>(hr));
+    };
+    const Path parent = parentOf(paths[0]);
+
+    // The child pointers point into these, so they must outlive the menu.
+    using Pidl = std::unique_ptr<ITEMIDLIST, decltype(&ILFree)>;
+    std::vector<Pidl> owned;
+    std::vector<PCUITEMID_CHILD> children;
+    ComPtr<IShellFolder> folder;
+    for (const Path& path : paths) {
+        if (_wcsicmp(parentOf(path).c_str(), parent.c_str()) != 0) {
+            return Fail(ErrorCode::IoError, L"Select items from one folder to use more options.");
+        }
+        PIDLIST_ABSOLUTE full = nullptr;
+        HRESULT hr = SHParseDisplayName(path.c_str(), nullptr, &full, 0, nullptr);
+        if (FAILED(hr)) {
+            return failed(hr, L"Cannot read " + path);
+        }
+        owned.emplace_back(full, &ILFree);
+        PCUITEMID_CHILD child = nullptr;
+        ComPtr<IShellFolder> itemParent;
+        hr = SHBindToParent(full, IID_PPV_ARGS(&itemParent), &child);
+        if (FAILED(hr)) {
+            return failed(hr, L"Cannot read " + path);
+        }
+        if (!folder) {
+            folder = itemParent;
+        }
+        children.push_back(child);
+    }
+
+    ComPtr<IContextMenu> menu;
+    HRESULT hr = folder->GetUIObjectOf(owner, static_cast<UINT>(children.size()), children.data(),
+                                       __uuidof(IContextMenu), nullptr,
+                                       reinterpret_cast<void**>(menu.GetAddressOf()));
+    if (FAILED(hr)) {
+        return failed(hr, L"Cannot load the shell menu.");
+    }
+    HMENU popup = CreatePopupMenu();
+    if (!popup) {
+        return Fail(ErrorCode::IoError, L"Cannot create the menu.", GetLastError());
+    }
+    constexpr UINT kFirst = 1;
+    constexpr UINT kLast = 0x7FFF;
+    hr = menu->QueryContextMenu(popup, 0, kFirst, kLast, CMF_NORMAL);
+    if (FAILED(hr)) {
+        DestroyMenu(popup);
+        return failed(hr, L"Cannot build the shell menu.");
+    }
+
+    ComPtr<IContextMenu2> menu2;
+    ComPtr<IContextMenu3> menu3;
+    menu.As(&menu2); // either may stay null; then that menu type simply is not forwarded
+    menu.As(&menu3);
+    window.setShellMenu(menu2.Get(), menu3.Get());
+    SetForegroundWindow(owner);
+    const UINT command = static_cast<UINT>(
+        TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, owner, nullptr));
+    window.setShellMenu(nullptr, nullptr);
+
+    hr = S_OK;
+    if (command != 0) {
+        CMINVOKECOMMANDINFOEX info{};
+        info.cbSize = sizeof(info);
+        info.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+        info.hwnd = owner;
+        info.lpVerb = MAKEINTRESOURCEA(command - kFirst);
+        info.lpVerbW = MAKEINTRESOURCEW(command - kFirst);
+        info.lpDirectoryW = parent.c_str();
+        info.nShow = SW_SHOWNORMAL;
+        info.ptInvoke = at;
+        hr = menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
+    }
+    DestroyMenu(popup);
+    if (FAILED(hr) && hr != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+        return failed(hr, L"The shell command failed.");
+    }
+    return Ok();
+}
+
 } // namespace
 
 App::~App()
@@ -187,7 +712,7 @@ App::~App()
     }
 }
 
-Result<void> App::start(HINSTANCE instance, int showCommand)
+Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
 {
     if (auto created = window_.create(instance); !created.ok()) {
         return created.error();
@@ -221,6 +746,8 @@ Result<void> App::start(HINSTANCE instance, int showCommand)
             renameSelection();
         } else if (id == ui::kCommandNewFolder) {
             newFolder();
+        } else if (id == ui::kCommandUndo) {
+            undoLast();
         } else if (id == ui::kCommandCancelSearch) {
             endSearch();
         } else if (id == ui::kCommandBuildIndex) {
@@ -260,6 +787,7 @@ Result<void> App::start(HINSTANCE instance, int showCommand)
     window_.fileList().onBack = [this] { goBack(); };
     window_.fileList().onForward = [this] { goForward(); };
     window_.fileList().onOpenInNewTab = [this](const FileEntry& entry) { newTab(entry.path); };
+    window_.fileList().onContextMenu = [this](POINT at, const FileEntry* entry) { showContextMenu(at, entry); };
     window_.addressBar().onNavigate = [this](Path path) { navigateTo(std::move(path)); };
     window_.addressBar().onError = [this](std::wstring message) { showError(message); };
     window_.tabStrip().onSelect = [this](size_t index) { selectTab(index); };
@@ -287,6 +815,11 @@ Result<void> App::start(HINSTANCE instance, int showCommand)
     window_.commandBar().onView = [this](int mode) {
         tabs_.active().viewMode = mode;
         window_.fileList().setViewMode(static_cast<ui::ViewMode>(mode));
+        updateCommandState();
+        SetFocus(window_.fileList().handle());
+    };
+    window_.commandBar().onGroup = [this](int by, int direction) {
+        window_.fileList().setGroup(static_cast<ui::GroupBy>(by), static_cast<SortDirection>(direction));
         updateCommandState();
         SetFocus(window_.fileList().handle());
     };
@@ -334,14 +867,22 @@ Result<void> App::start(HINSTANCE instance, int showCommand)
         {FVIRTKEY, VK_F2, ui::kCommandRename},
         {FCONTROL | FSHIFT | FVIRTKEY, 'N', ui::kCommandNewFolder},
         {FVIRTKEY, VK_ESCAPE, ui::kCommandCancelSearch},
+        {FCONTROL | FVIRTKEY, 'Z', ui::kCommandUndo},
     };
     fileAccelerators_ = CreateAcceleratorTableW(fileAccelerators,
                                                 static_cast<int>(std::size(fileAccelerators)));
 
     setTheme(loadTheme().isDark ? ui::Theme::dark() : ui::Theme::light());
 
+    window_.sidebar().setPins(loadSetting(L"pins"));
+    window_.sidebar().onPinsChanged = [this](const std::wstring& joined) {
+        if (auto saved = saveSetting(L"pins", joined); !saved.ok()) {
+            showError(saved.error().message, saved.error().win32);
+        }
+    };
+
     window_.show(showCommand);
-    newTab(L"C:\\");
+    newTab(startFolder(folder));
     return Ok();
 }
 
@@ -355,6 +896,12 @@ int App::run()
         // Clipboard and delete keys must not steal Ctrl+C, Ctrl+V or Delete from the address bar.
         if (GetFocus() == window_.fileList().handle() &&
             TranslateAcceleratorW(window_.handle(), fileAccelerators_, &message)) {
+            continue;
+        }
+        if (message.message == WM_KEYDOWN && message.wParam == 'C' &&
+            GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) < 0 && GetKeyState(VK_MENU) >= 0 &&
+            GetFocus() == window_.fileList().handle()) {
+            copyAsPath();
             continue;
         }
         // Ctrl+Shift+D toggles Dark and Light; bit 30 skips key auto-repeat.
@@ -426,23 +973,7 @@ void App::setTheme(const ui::Theme& theme)
 void App::toggleTheme()
 {
     setTheme(isDark_ ? ui::Theme::light() : ui::Theme::dark());
-
-    const Path folder = settingsFolder();
-    if (folder.empty()) {
-        showError(L"Cannot save the theme: APPDATA is unavailable.");
-        return;
-    }
-    CreateDirectoryW(folder.c_str(), nullptr); // fails harmlessly if it exists
-    const Path file = folder + L"\\settings.ini";
-    Settings settings;
-    if (auto loaded = Settings::load(file); loaded.ok()) {
-        settings = std::move(loaded.value());
-    } else if (loaded.error().code != ErrorCode::NotFound) {
-        showError(loaded.error().message); // don't overwrite settings we could not read
-        return;
-    }
-    settings.set(L"theme", isDark_ ? L"dark" : L"light");
-    if (auto saved = settings.save(file); !saved.ok()) {
+    if (auto saved = saveSetting(L"theme", isDark_ ? L"dark" : L"light"); !saved.ok()) {
         showError(saved.error().message, saved.error().win32);
     }
 }
@@ -642,6 +1173,164 @@ void App::openEntry(const FileEntry& entry)
     }
 }
 
+void App::showContextMenu(POINT screen, const FileEntry* entry)
+{
+    if (window_.settingsVisible()) {
+        return;
+    }
+    // Copied, because the listing can change while the menu is open.
+    const std::optional<FileEntry> target = entry ? std::optional<FileEntry>(*entry) : std::nullopt;
+    const std::vector<Path> before = window_.fileList().selectedPaths();
+    const Path current = tabs_.active().currentPath();
+    const Path code = findCode();
+
+    enum : int { kOpen = 1, kOpenTab, kCut, kCopy, kPaste, kRename, kDelete, kNewFolder, kProperties,
+                 kCopyPath, kOpenWith, kNotepad, kTerminal, kCode, kNewWindow, kPin, kZip,
+                 kShare, kMoreOptions, kUndo };
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    const auto add = [menu](int id, const wchar_t* text, bool enabled = true) {
+        AppendMenuW(menu, MF_STRING | (enabled ? 0u : MF_GRAYED), id, text);
+    };
+    if (target) {
+        const bool single = before.size() == 1;
+        add(kCut, L"Cut\tCtrl+X");
+        add(kCopy, L"Copy\tCtrl+C");
+        add(kCopyPath, L"Copy as path\tCtrl+Shift+C");
+        add(kRename, L"Rename\tF2", single);
+        add(kDelete, L"Delete\tDel");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        add(kOpen, L"Open\tEnter");
+        if (target->isDirectory) {
+            add(kOpenTab, L"Open in new tab");
+            add(kNewWindow, L"Open in new window", single);
+            add(kTerminal, L"Open in Terminal", single);
+        } else {
+            add(kOpenWith, L"Open with...", single);
+            add(kNotepad, L"Edit in Notepad", single);
+        }
+        if (!code.empty()) {
+            add(kCode, L"Open with Code", single);
+        }
+        if (target->isDirectory) {
+            add(kPin, L"Pin to Quick access");
+        }
+        add(kZip, L"Compress to ZIP");
+        add(kShare, L"Share", !target->isDirectory);
+        add(kProperties, L"Properties\tAlt+Enter");
+        add(kMoreOptions, L"Show more options");
+    } else {
+        add(kPaste, L"Paste\tCtrl+V", !clipboard_.empty() && !navigating_);
+        add(kNewFolder, L"New folder\tCtrl+Shift+N");
+        if (!undo_.empty()) {
+            add(kUndo,
+                undoKind_ == FileOpKind::Delete   ? L"Undo Delete\tCtrl+Z"
+                : undoKind_ == FileOpKind::Rename ? L"Undo Rename\tCtrl+Z"
+                                                  : L"Undo Move\tCtrl+Z",
+                !running_ && !navigating_);
+        }
+        add(kTerminal, L"Open in Terminal");
+        if (!code.empty()) {
+            add(kCode, L"Open with Code");
+        }
+        add(kProperties, L"Properties");
+    }
+
+    const int id = window_.commandBar().showMenu(menu, screen);
+    // Never act on different files than the ones the menu was opened for.
+    if (id == 0 || window_.fileList().selectedPaths() != before) {
+        return;
+    }
+    const Path path = target ? target->path : current;
+    const auto start = [this](const Path& exe, const std::wstring& arguments) {
+        if (!launch(window_.handle(), exe, arguments)) {
+            showError(L"Cannot start " + exe, GetLastError());
+        }
+    };
+    switch (id) {
+    case kOpen: openEntry(*target); break;
+    case kOpenTab: newTab(path); break;
+    case kCut: copySelection(true); break;
+    case kCopy: copySelection(false); break;
+    case kCopyPath: copyAsPath(); break;
+    case kPaste: paste(); break;
+    case kRename: renameSelection(); break;
+    case kDelete: deleteSelection(); break;
+    case kNewFolder: newFolder(); break;
+    case kUndo: undoLast(); break;
+    case kNotepad: start(systemFile(L"notepad.exe"), quoteArg(path)); break;
+    case kCode: start(code, quoteArg(path)); break;
+    case kOpenWith: {
+        const OPENASINFO info{path.c_str(), nullptr, OAIF_EXEC | OAIF_ALLOW_REGISTRATION};
+        const HRESULT result = SHOpenWithDialog(window_.handle(), &info);
+        if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            showError(L"Cannot open " + path, static_cast<unsigned long>(result));
+        }
+        break;
+    }
+    case kTerminal: {
+        // "-d ." avoids wt treating ';' in a folder name as a command separator.
+        const Path wt = expanded(L"%LOCALAPPDATA%\\Microsoft\\WindowsApps\\wt.exe");
+        if (!isFile(wt) || !launch(window_.handle(), wt, L"-d .", path)) {
+            const Path shell = systemFile(L"WindowsPowerShell\\v1.0\\powershell.exe");
+            if (!launch(window_.handle(), shell, L"-NoExit", path)) {
+                showError(L"Cannot open a terminal in " + path, GetLastError());
+            }
+        }
+        break;
+    }
+    case kNewWindow: {
+        std::vector<wchar_t> self(32768);
+        const DWORD length = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+        if (length > 0 && length < self.size()) {
+            start(Path(self.data(), length), quoteArg(path));
+        }
+        break;
+    }
+    case kPin:
+        for (const Path& item : before) {
+            const DWORD attributes = GetFileAttributesW(item.c_str());
+            if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                window_.sidebar().pin(item);
+            }
+        }
+        break;
+    case kZip: {
+        const Path folder = withoutTrailingSeparators(path.substr(0, path.find_last_of(L"\\/") + 1));
+        const auto done = [this, folder](DWORD exitCode) {
+            if (!searchActive_ &&
+                _wcsicmp(withoutTrailingSeparators(tabs_.active().currentPath()).c_str(),
+                         folder.c_str()) == 0) {
+                refreshFolder();
+            }
+            if (exitCode != 0) {
+                showError(L"Compress to ZIP failed (tar exit code " + std::to_wstring(exitCode) + L").");
+            }
+        };
+        if (auto started = startZip(window_.handle(), before, path, done); !started.ok()) {
+            showError(started.error().message, started.error().win32);
+        }
+        break;
+    }
+    case kShare:
+        if (auto shared = shareItems(window_.handle(), before); !shared.ok()) {
+            showError(shared.error().message, shared.error().win32);
+        }
+        break;
+    case kMoreOptions:
+        if (auto shown = showShellMenu(window_, before, screen); !shown.ok()) {
+            showError(shown.error().message, shown.error().win32);
+        }
+        CoFreeUnusedLibraries(); // unload shell extension DLLs that are no longer in use
+        break;
+    case kProperties:
+        ui::PropertiesDialog::show(window_.handle(), path);
+        break;
+    }
+}
+
 void App::showError(const std::wstring& message, unsigned long win32)
 {
     std::wstring text = message;
@@ -674,6 +1363,8 @@ void App::updateCommandState()
     bar.setEnabled(Command::Paste, !clipboard_.empty() && !navigating_ && !settings);
     bar.setSortSpec(window_.fileList().sortSpec());
     bar.setViewMode(static_cast<int>(window_.fileList().viewMode()));
+    bar.setGroup(static_cast<int>(window_.fileList().groupBy()),
+                 static_cast<int>(window_.fileList().groupDirection()));
 }
 
 void App::newTab(Path path)
@@ -775,6 +1466,20 @@ void App::copySelection(bool cut)
     clipboard_ = std::move(paths);
     clipboardIsCut_ = cut;
     updateCommandState();
+}
+
+void App::copyAsPath()
+{
+    std::wstring text;
+    for (const Path& path : window_.fileList().selectedPaths()) {
+        if (!text.empty()) {
+            text += L"\r\n";
+        }
+        text += L"\"" + path + L"\"";
+    }
+    if (!text.empty() && !platform::copyToClipboard(window_.handle(), text)) {
+        showError(L"Cannot copy the path", GetLastError());
+    }
 }
 
 void App::paste()
@@ -1066,6 +1771,19 @@ void App::cancelSearch()
     SetFocus(window_.fileList().handle());
 }
 
+void App::undoLast()
+{
+    if (undo_.empty() || running_ || navigating_ || window_.settingsVisible()) {
+        return;
+    }
+    FileOp op;
+    op.kind = FileOpKind::Undo;
+    op.undoOf = undoKind_;
+    op.undo = std::move(undo_);
+    undo_.clear(); // one level: no redo, and a failed restore is not retried
+    runOperation(std::move(op), L"Undoing...");
+}
+
 void App::runOperation(FileOp op, const wchar_t* text)
 {
     if (running_) {
@@ -1099,6 +1817,16 @@ void App::finishOperation()
         }
     } else if (running_->op.kind == FileOpKind::Move) {
         clipboard_.clear(); // a cut can be pasted only once
+    }
+    // Only Delete (to Recycle Bin), Rename and Move are undoable. Any other operation,
+    // including a permanent delete (no resulting items) and Undo itself, clears the record.
+    // A cancelled or partly failed operation keeps what did succeed.
+    const FileOpKind kind = running_->op.kind;
+    if (kind == FileOpKind::Delete || kind == FileOpKind::Rename || kind == FileOpKind::Move) {
+        undo_ = std::move(running_->job.undo);
+        undoKind_ = kind;
+    } else {
+        undo_.clear();
     }
     running_.reset();
     refreshFolder();
