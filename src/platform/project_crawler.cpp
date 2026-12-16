@@ -1,8 +1,8 @@
 #include "platform/project_crawler.hpp"
 
+#include <shlobj.h>
+
 #include <cstring>
-#include <fstream>
-#include <iterator>
 
 namespace fc::platform {
 namespace {
@@ -20,17 +20,24 @@ Path exeFolder()
     return full.substr(0, full.find_last_of(L'\\'));
 }
 
-std::wstring toWide(const std::string& utf8)
+// Takes ownership of memory: the clipboard keeps it, or it is freed here.
+bool setClipboard(HWND owner, UINT format, HGLOBAL memory)
 {
-    const int length = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-    std::wstring wide(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), length);
-    return wide;
+    bool copied = false;
+    if (OpenClipboard(owner)) {
+        EmptyClipboard();
+        copied = SetClipboardData(format, memory) != nullptr;
+        CloseClipboard();
+    }
+    if (!copied) {
+        GlobalFree(memory);
+    }
+    return copied;
 }
 
 } // namespace
 
-ProjectMap buildProjectMap(const Path& folder)
+ProjectMap buildProjectMap(const Path& folder, bool keepInFolder)
 {
     ProjectMap map;
     const Path home = exeFolder();
@@ -41,7 +48,24 @@ ProjectMap buildProjectMap(const Path& folder)
     }
     // A trailing backslash would escape the closing quote.
     const Path target = folder.substr(0, folder.find_last_not_of(L"\\/") + 1);
+    const std::wstring name = target.substr(target.find_last_of(L"\\/") + 1) + L"_MAP.md";
+    Path outFolder = target;
+    if (!keepInFolder) {
+        wchar_t temp[MAX_PATH + 1]{};
+        const DWORD length = GetTempPathW(MAX_PATH + 1, temp);
+        if (length == 0 || length > MAX_PATH) {
+            map.error = L"Cannot find the Temp folder.";
+            return map;
+        }
+        outFolder = Path(temp) + L"FileCrawler"; // GetTempPathW ends with a backslash
+        CreateDirectoryW(outFolder.c_str(), nullptr); // fails harmlessly if it exists
+    }
+    const Path out = outFolder + L"\\" + name;
+    DeleteFileW(out.c_str()); // so an old map is never mistaken for the new one
     std::wstring command = L"python.exe -I -X utf8 \"" + script + L"\" \"" + target + L"\"";
+    if (!keepInFolder) {
+        command += L" \"" + out + L"\"";
+    }
 
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
@@ -66,19 +90,11 @@ ProjectMap buildProjectMap(const Path& folder)
         return map;
     }
 
-    map.file = target + L"\\PROJECT_MAP.md";
-    std::ifstream in(map.file.c_str(), std::ios::binary);
-    const std::string bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-    if (bytes.empty()) {
-        map.error = L"Cannot read " + map.file;
+    if (GetFileAttributesW(out.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        map.error = L"No map at " + out + L". Is project_crawler.py next to the exe up to date?";
         return map;
     }
-    for (const wchar_t c : toWide(bytes)) {
-        if (c == L'\n') {
-            map.text += L'\r';
-        }
-        map.text += c;
-    }
+    map.file = out;
     return map;
 }
 
@@ -90,20 +106,34 @@ bool copyToClipboard(HWND owner, const std::wstring& text)
         return false;
     }
     void* target = GlobalLock(memory);
-    bool copied = false;
-    if (target != nullptr) {
-        std::memcpy(target, text.c_str(), size);
-        GlobalUnlock(memory);
-        if (OpenClipboard(owner)) {
-            EmptyClipboard();
-            copied = SetClipboardData(CF_UNICODETEXT, memory) != nullptr; // the clipboard owns it now
-            CloseClipboard();
-        }
-    }
-    if (!copied) {
+    if (target == nullptr) {
         GlobalFree(memory);
+        return false;
     }
-    return copied;
+    std::memcpy(target, text.c_str(), size);
+    GlobalUnlock(memory);
+    return setClipboard(owner, CF_UNICODETEXT, memory);
+}
+
+bool copyFileToClipboard(HWND owner, const Path& file)
+{
+    // CF_HDROP: a DROPFILES header, then the paths, ended by two nulls (GMEM_ZEROINIT supplies them).
+    const size_t bytes = file.size() * sizeof(wchar_t);
+    const HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT,
+                                       sizeof(DROPFILES) + bytes + 2 * sizeof(wchar_t));
+    if (memory == nullptr) {
+        return false;
+    }
+    auto* drop = static_cast<DROPFILES*>(GlobalLock(memory));
+    if (drop == nullptr) {
+        GlobalFree(memory);
+        return false;
+    }
+    drop->pFiles = sizeof(DROPFILES);
+    drop->fWide = TRUE;
+    std::memcpy(drop + 1, file.c_str(), bytes);
+    GlobalUnlock(memory);
+    return setClipboard(owner, CF_HDROP, memory);
 }
 
 } // namespace fc::platform

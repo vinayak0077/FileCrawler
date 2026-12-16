@@ -86,6 +86,14 @@ const wchar_t* driveIconName(UINT type)
     }
 }
 
+// After a toggle at `row` changed the row count by `delta`, keeps an index pointing at the same row.
+void shiftAfterToggle(int& idx, int row, int delta, int removedFallback)
+{
+    if (idx <= row) return;
+    if (delta >= 0) idx += delta;
+    else idx = idx <= row - delta ? removedFallback : idx + delta;
+}
+
 } // namespace
 
 Sidebar::~Sidebar()
@@ -94,6 +102,8 @@ Sidebar::~Sidebar()
         DestroyWindow(hwnd_);
     }
     destroyIcons(0);
+    destroyDriveIcons();
+    if (folderIcon_) DestroyIcon(folderIcon_);
     if (uiFont_) DeleteObject(uiFont_);
     if (headerFont_) DeleteObject(headerFont_);
 }
@@ -148,17 +158,26 @@ void Sidebar::setDpi(int dpi)
 void Sidebar::setCurrentPath(const fc::Path& path)
 {
     currentPath_ = path;
-    updateSelection();
-    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    const size_t rowsBefore = tree_.rows().size();
+    updateSelection(); // may expand the tree down to `path`
+    if (tree_.rows().size() != rowsBefore) hot_ = pressed_ = -1;
+    if (selected_ >= static_cast<int>(items_.size())) focus_ = selected_;
+    if (focus_ >= rowCount()) focus_ = rowCount() > 1 ? 1 : -1;
+    if (hwnd_) {
+        setScroll(scrollY_);
+        if (selected_ >= 0) ensureVisible(selected_);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void Sidebar::refreshDrives()
 {
     destroyIcons(quickCount_);
     items_.resize(quickCount_);
-    appendDrives();
-    if (focus_ >= static_cast<int>(items_.size())) focus_ = items_.size() > 1 ? 1 : -1;
-    updateSelection();
+    appendDrives(); // rebuilds the tree roots, so expanded folders collapse
+    hot_ = pressed_ = -1;
+    if (focus_ >= rowCount()) focus_ = rowCount() > 1 ? 1 : -1;
+    updateSelection(); // re-expands the path to the current folder
     setScroll(scrollY_);
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -210,9 +229,12 @@ void Sidebar::rebuildPins()
         items_.push_back({false, slash == std::wstring::npos ? p : t.substr(slash + 1), p, icon, L"folder_a"});
     }
     quickCount_ = items_.size();
+    items_.push_back({true, L"DRIVES", {}, nullptr}); // drives and their tree stay as they are
     hot_ = pressed_ = -1;
     focus_ = items_.size() > 1 ? 1 : -1;
-    refreshDrives();
+    updateSelection();
+    setScroll(scrollY_);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Sidebar::savePins()
@@ -283,6 +305,12 @@ void Sidebar::buildQuickAccess()
         if (!icon) icon = folderIcon(path);
         items_.push_back({false, k.label, path, icon, k.icon});
     }
+    HICON pc = IconPack::load(L"drive", metrics_.iconPixelSize);
+    if (!pc) pc = folderIcon(L"C:\\");
+    items_.push_back({false, L"This PC", fc::Path(fc::kThisPcPath), pc, L"drive"});
+    HICON bin = IconPack::load(L"recycle_bin", metrics_.iconPixelSize);
+    if (!bin) bin = folderIcon(L"C:\\");
+    items_.push_back({false, L"Recycle Bin", fc::Path(fc::kRecycleBinPath), bin, L"recycle_bin"});
     knownCount_ = quickCount_ = items_.size();
     focus_ = items_.size() > 1 ? 1 : -1;
 }
@@ -290,6 +318,16 @@ void Sidebar::buildQuickAccess()
 void Sidebar::appendDrives()
 {
     items_.push_back({true, L"DRIVES", {}, nullptr});
+    destroyDriveIcons();
+    if (!folderIcon_) {
+        folderIcon_ = IconPack::load(L"folder_a", metrics_.iconPixelSize);
+        if (!folderIcon_) {
+            SHSTOCKICONINFO si{};
+            si.cbSize = sizeof(si);
+            if (SUCCEEDED(SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICON | SHGSI_SMALLICON, &si))) folderIcon_ = si.hIcon;
+        }
+    }
+    std::vector<fc::Path> roots;
     const DWORD mask = GetLogicalDrives();
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) continue;
@@ -306,9 +344,10 @@ void Sidebar::appendDrives()
         const wchar_t* iconName = driveIconName(type);
         HICON icon = IconPack::load(iconName, metrics_.iconPixelSize);
         if (!icon) icon = driveIcon(type);
-        items_.push_back({false, std::wstring(name) + L" (" + std::wstring(1, letter) + L":)", root, icon,
-                          iconName});
+        drives_.push_back({letter, std::wstring(name) + L" (" + std::wstring(1, letter) + L":)", icon, iconName});
+        roots.push_back(root);
     }
+    tree_.setRoots(roots);
 }
 
 void Sidebar::destroyIcons(size_t from)
@@ -330,17 +369,43 @@ void Sidebar::reloadIcons()
             it.icon = icon;
         }
     }
+    for (Drive& d : drives_) {
+        if (HICON icon = IconPack::load(d.iconName, metrics_.iconPixelSize)) {
+            if (d.icon) DestroyIcon(d.icon);
+            d.icon = icon;
+        }
+    }
+    if (HICON icon = IconPack::load(L"folder_a", metrics_.iconPixelSize)) {
+        if (folderIcon_) DestroyIcon(folderIcon_);
+        folderIcon_ = icon;
+    }
 }
 
 void Sidebar::updateSelection()
 {
     selected_ = -1;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
-        if (!items_[i].isHeader && samePath(items_[i].path, currentPath_)) {
-            selected_ = i;
-            break;
+    const auto matchItems = [this] {
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+            if (!items_[i].isHeader && samePath(items_[i].path, currentPath_)) {
+                selected_ = i;
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!navFromTree_ && matchItems()) return;
+    if (!currentPath_.empty()) {
+        // Select the row only if it is already visible. The tree no longer expands itself to follow the
+        // current folder; the user opens branches with the chevron or the arrow keys.
+        const int count = static_cast<int>(tree_.rows().size());
+        for (int row = 0; row < count; ++row) {
+            if (samePath(tree_.pathOf(row), currentPath_)) {
+                selected_ = static_cast<int>(items_.size()) + row;
+                return;
+            }
         }
     }
+    if (navFromTree_) matchItems();
 }
 
 RECT Sidebar::rowRect(int index) const
@@ -356,14 +421,14 @@ int Sidebar::hitTest(int, int y) const
     const int rel = y + scrollY_ - metrics_.padding;
     if (rel < 0) return -1;
     const int i = rel / metrics_.sidebarItemHeight;
-    return (i < static_cast<int>(items_.size()) && !items_[i].isHeader) ? i : -1;
+    return (i < rowCount() && !isHeaderRow(i)) ? i : -1;
 }
 
 int Sidebar::maxScroll() const
 {
     RECT c{};
     GetClientRect(hwnd_, &c);
-    const int content = metrics_.padding * 2 + static_cast<int>(items_.size()) * metrics_.sidebarItemHeight;
+    const int content = metrics_.padding * 2 + rowCount() * metrics_.sidebarItemHeight;
     return (std::max)(0, content - static_cast<int>(c.bottom));
 }
 
@@ -405,20 +470,119 @@ void Sidebar::setHot(int index)
 void Sidebar::moveFocus(int dir)
 {
     int i = focus_ + dir;
-    while (i >= 0 && i < static_cast<int>(items_.size()) && items_[i].isHeader) i += dir;
-    if (i < 0 || i >= static_cast<int>(items_.size())) return;
+    while (i >= 0 && i < rowCount() && isHeaderRow(i)) i += dir;
+    if (i < 0 || i >= rowCount()) return;
+    focusRow(i);
+}
+
+void Sidebar::focusRow(int index)
+{
     const int old = focus_;
-    focus_ = i;
+    focus_ = index;
     invalidateItem(old);
-    invalidateItem(i);
-    ensureVisible(i);
+    invalidateItem(index);
+    ensureVisible(index);
+}
+
+// Right: expand, or step into the first child. Left: collapse, or step to the parent.
+void Sidebar::moveHorizontal(int dir)
+{
+    const int base = static_cast<int>(items_.size());
+    const std::vector<FolderNode>& rows = tree_.rows();
+    const int t = focus_ - base;
+    if (t < 0 || t >= static_cast<int>(rows.size())) return;
+    const FolderNode& n = rows[t];
+    if (dir > 0) {
+        if (!n.hasChildren) return;
+        if (!n.expanded) toggleRow(focus_);
+        else if (t + 1 < static_cast<int>(rows.size()) && rows[t + 1].depth > n.depth) focusRow(focus_ + 1);
+    } else {
+        if (n.expanded) toggleRow(focus_);
+        else if (n.parent >= 0) focusRow(base + n.parent);
+    }
+}
+
+void Sidebar::toggleRow(int index)
+{
+    const int t = index - static_cast<int>(items_.size());
+    const int before = static_cast<int>(tree_.rows().size());
+    if (t < 0 || t >= before) return;
+    tree_.toggle(t); // one directory read on first expand; collapse frees the subtree
+    const int delta = static_cast<int>(tree_.rows().size()) - before;
+    if (delta != 0) {
+        shiftAfterToggle(selected_, index, delta, -1);
+        shiftAfterToggle(focus_, index, delta, index);
+        hot_ = pressed_ = -1;
+        setScroll(scrollY_);
+    }
+    RECT r = rowRect(index), c{};
+    GetClientRect(hwnd_, &c);
+    r.bottom = c.bottom;
+    InvalidateRect(hwnd_, &r, FALSE);
+}
+
+bool Sidebar::onChevron(int index, int x) const
+{
+    const int t = index - static_cast<int>(items_.size());
+    if (t < 0 || t >= static_cast<int>(tree_.rows().size())) return false;
+    const FolderNode& n = tree_.rows()[t];
+    if (!n.hasChildren) return false;
+    const int left = metrics_.gap + metrics_.accentBarWidth + metrics_.padding + n.depth * metrics_.iconPixelSize;
+    return x >= left && x < left + metrics_.iconPixelSize;
+}
+
+fc::Path Sidebar::pathOfRow(int index) const
+{
+    const int base = static_cast<int>(items_.size());
+    return index < base ? items_[index].path : tree_.pathOf(index - base);
+}
+
+const Sidebar::Drive* Sidebar::driveFor(const std::wstring& root) const
+{
+    if (root.empty()) return nullptr;
+    for (const Drive& d : drives_)
+        if (d.letter == root[0]) return &d;
+    return nullptr;
+}
+
+void Sidebar::destroyDriveIcons()
+{
+    for (Drive& d : drives_)
+        if (d.icon) DestroyIcon(d.icon);
+    drives_.clear();
+}
+
+// Folder names only. Hidden/system folders ($RECYCLE.BIN, System Volume Information, AppData) are skipped,
+// like Explorer's default. One enumeration per expand; names are sorted once here.
+bool Sidebar::loadFolders(const fc::Path& folder, std::vector<std::wstring>& names)
+{
+    fc::Path pattern = folder;
+    if (!pattern.empty() && pattern.back() != L'\\') pattern += L'\\';
+    pattern += L'*';
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &fd, FindExSearchLimitToDirectories, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+        if (fd.cFileName[0] == L'.' && (!fd.cFileName[1] || (fd.cFileName[1] == L'.' && !fd.cFileName[2]))) continue;
+        names.emplace_back(fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) {
+        return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    });
+    return true;
 }
 
 void Sidebar::navigateTo(int index)
 {
-    if (index >= 0 && index < static_cast<int>(items_.size()) && !items_[index].isHeader && onNavigate) {
-        onNavigate(items_[index].path);
-    }
+    if (index < 0 || index >= rowCount() || isHeaderRow(index) || !onNavigate) return;
+    navFromTree_ = index >= static_cast<int>(items_.size());
+    const fc::Path target = pathOfRow(index); // copy: the callback can reach setCurrentPath() and move rows
+    onNavigate(target);
+    navFromTree_ = false;
 }
 
 void Sidebar::paint(HDC dc, const RECT& clip)
@@ -429,17 +593,24 @@ void Sidebar::paint(HDC dc, const RECT& clip)
     SetBkMode(dc, TRANSPARENT);
     const bool focused = GetFocus() == hwnd_;
     const Metrics& m = metrics_;
-    for (int i = 0; i < static_cast<int>(items_.size()); ++i) {
+    const int base = static_cast<int>(items_.size());
+    const std::vector<FolderNode>& nodes = tree_.rows();
+    // Only rows that intersect the dirty rect.
+    const int first = (std::max<int>)(0, (clip.top + scrollY_ - m.padding) / m.sidebarItemHeight);
+    const int last = (std::min<int>)(rowCount() - 1, (clip.bottom + scrollY_ - m.padding) / m.sidebarItemHeight);
+    HPEN chevronPen = CreatePen(PS_SOLID, (std::max)(1, dpi_ / 96), theme_.textMuted);
+    HGDIOBJ oldPen = SelectObject(dc, chevronPen);
+    for (int i = first; i <= last; ++i) {
         const RECT row = rowRect(i);
-        if (row.bottom < clip.top || row.top > clip.bottom) continue;
-        const Item& it = items_[i];
+        const FolderNode* node = i >= base ? &nodes[i - base] : nullptr;
+        const Item* it = node ? nullptr : &items_[i];
         RECT pill{row.left + m.gap, row.top + m.gap / 2, row.right - m.gap, row.bottom - m.gap / 2};
         RECT tr{pill.left + m.accentBarWidth + m.padding, row.top, pill.right - m.padding, row.bottom};
         const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
-        if (it.isHeader) {
+        if (it && it->isHeader) {
             SelectObject(dc, headerFont_);
             SetTextColor(dc, theme_.textMuted);
-            DrawTextW(dc, it.label.c_str(), -1, &tr, flags);
+            DrawTextW(dc, it->label.c_str(), -1, &tr, flags);
             continue;
         }
         if (i == selected_) {
@@ -455,15 +626,36 @@ void Sidebar::paint(HDC dc, const RECT& clip)
         if (focused && i == focus_) {
             outlinePill(dc, pill, theme_.accent, m.focusRingWidth, m.cornerRadius);
         }
-        if (it.icon) {
-            DrawIconEx(dc, tr.left, row.top + (m.sidebarItemHeight - m.iconPixelSize) / 2, it.icon,
+        HICON icon = nullptr;
+        const std::wstring* label = nullptr;
+        if (node) {
+            tr.left += node->depth * m.iconPixelSize;
+            if (node->hasChildren) {
+                const int cx = tr.left + m.iconPixelSize / 2, cy = (row.top + row.bottom) / 2;
+                const int s = (std::max)(2, m.iconPixelSize / 4);
+                const POINT right[3] = {{cx - s / 2, cy - s}, {cx + s / 2, cy}, {cx - s / 2, cy + s}};
+                const POINT down[3] = {{cx - s, cy - s / 2}, {cx, cy + s / 2}, {cx + s, cy - s / 2}};
+                Polyline(dc, node->expanded ? down : right, 3);
+            }
+            tr.left += m.iconPixelSize; // chevron column
+            const Drive* d = node->depth == 0 ? driveFor(node->name) : nullptr;
+            icon = d ? d->icon : folderIcon_;
+            label = d ? &d->label : &node->name;
+        } else {
+            icon = it->icon;
+            label = &it->label;
+        }
+        if (icon) {
+            DrawIconEx(dc, tr.left, row.top + (m.sidebarItemHeight - m.iconPixelSize) / 2, icon,
                        m.iconPixelSize, m.iconPixelSize, 0, nullptr, DI_NORMAL);
         }
         tr.left += m.iconPixelSize + m.padding;
         SelectObject(dc, uiFont_);
         SetTextColor(dc, theme_.text);
-        DrawTextW(dc, it.label.c_str(), -1, &tr, flags);
+        DrawTextW(dc, label->c_str(), -1, &tr, flags);
     }
+    SelectObject(dc, oldPen);
+    DeleteObject(chevronPen);
 }
 
 LRESULT CALLBACK Sidebar::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -520,7 +712,15 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     case WM_LBUTTONDOWN: {
         SetFocus(hwnd_);
-        pressed_ = hitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+        const int x = static_cast<short>(LOWORD(lParam));
+        pressed_ = hitTest(x, static_cast<short>(HIWORD(lParam)));
+        if (pressed_ >= 0 && onChevron(pressed_, x)) {
+            const int row = pressed_;
+            pressed_ = -1;
+            focusRow(row);
+            toggleRow(row);
+            return 0;
+        }
         if (pressed_ >= 0) {
             SetCapture(hwnd_);
             const int old = focus_;
@@ -557,6 +757,8 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == VK_UP) { moveFocus(-1); return 0; }
         if (wParam == VK_DOWN) { moveFocus(1); return 0; }
         if (wParam == VK_RETURN) { navigateTo(focus_); return 0; }
+        if (wParam == VK_RIGHT) { moveHorizontal(1); return 0; }
+        if (wParam == VK_LEFT) { moveHorizontal(-1); return 0; }
         break;
     case WM_SETFOCUS:
     case WM_KILLFOCUS:

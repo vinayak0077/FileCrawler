@@ -3,6 +3,11 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <propsys.h>
+#include <shobjidl.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +19,9 @@
 #include <vector>
 
 #pragma comment(lib, "windowscodecs.lib")
+#pragma comment(lib, "shlwapi.lib")
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace fc::ui {
 
@@ -23,6 +31,11 @@ constexpr wchar_t kClassName[] = L"FileCrawler.PreviewPane";
 constexpr UINT kMaxImageSide = 1600;
 constexpr DWORD kMaxTextBytes = 16 * 1024;
 constexpr int kMargin = 12;
+constexpr UINT_PTR kSettleTimer = 1;
+constexpr UINT kSettleMs = 200;
+constexpr uint64_t kMaxHandlerBytes = 50ull * 1024 * 1024;
+// Registry key under HKCR\.ext\shellex that names the preview handler CLSID.
+constexpr wchar_t kPreviewHandlerKey[] = L"{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
 std::wstring extensionOf(const std::wstring& name)
 {
@@ -136,10 +149,38 @@ std::wstring forEditControl(const std::wstring& text)
     return out;
 }
 
+// Feeds the file to the handler through the first initialization interface it supports.
+// Stream is preferred: it lets the handler run sandboxed without touching the path itself.
+bool initHandler(IPreviewHandler* handler, const wchar_t* path)
+{
+    using Microsoft::WRL::ComPtr;
+
+    ComPtr<IInitializeWithStream> withStream;
+    if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(withStream.GetAddressOf())))) {
+        ComPtr<IStream> stream;
+        return SUCCEEDED(SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_NONE,
+                                                FILE_ATTRIBUTE_NORMAL, FALSE, nullptr,
+                                                stream.GetAddressOf())) &&
+               SUCCEEDED(withStream->Initialize(stream.Get(), STGM_READ));
+    }
+    ComPtr<IInitializeWithItem> withItem;
+    if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(withItem.GetAddressOf())))) {
+        ComPtr<IShellItem> item;
+        return SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(item.GetAddressOf()))) &&
+               SUCCEEDED(withItem->Initialize(item.Get(), STGM_READ));
+    }
+    ComPtr<IInitializeWithFile> withFile;
+    if (SUCCEEDED(handler->QueryInterface(IID_PPV_ARGS(withFile.GetAddressOf())))) {
+        return SUCCEEDED(withFile->Initialize(path, STGM_READ));
+    }
+    return false;
+}
+
 } // namespace
 
 PreviewPane::~PreviewPane()
 {
+    unloadHandler();
     releaseBitmap();
 }
 
@@ -168,6 +209,12 @@ Result<void> PreviewPane::create(HWND parent, HINSTANCE instance)
                             0, 0, 0, 0, hwnd_, nullptr, instance, nullptr);
     if (edit_ == nullptr) {
         return Fail(ErrorCode::IoError, L"Creating the preview text box failed", GetLastError());
+    }
+    // Host for preview handlers; created once, shown only while a handler preview is active.
+    host_ = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_CLIPCHILDREN, 0, 0, 0, 0, hwnd_,
+                            nullptr, instance, nullptr);
+    if (host_ == nullptr) {
+        return Fail(ErrorCode::IoError, L"Creating the preview host failed", GetLastError());
     }
     return Ok();
 }
@@ -204,6 +251,8 @@ void PreviewPane::refresh()
         return;
     }
     releaseBitmap();
+    KillTimer(hwnd_, kSettleTimer); // restarting below is what debounces rapid selection changes
+    unloadHandler();
     ShowWindow(edit_, SW_HIDE);
     mode_ = Mode::Empty;
 
@@ -216,10 +265,80 @@ void PreviewPane::refresh()
             mode_ = Mode::Text;
             ShowWindow(edit_, SW_SHOWNA);
         } else {
+            // Info view shows at once; a handler preview replaces it once the selection settles.
             mode_ = Mode::Info;
+            if (!ext.empty() && entry_.driveType == 0 && entry_.size > 0 &&
+                entry_.size <= kMaxHandlerBytes) {
+                SetTimer(hwnd_, kSettleTimer, kSettleMs, nullptr);
+            }
         }
     }
     InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
+void PreviewPane::onSettled()
+{
+    KillTimer(hwnd_, kSettleTimer);
+    if (!hasEntry_ || !visible_ || mode_ != Mode::Info) {
+        return;
+    }
+    if (loadHandler()) {
+        mode_ = Mode::Handler;
+        InvalidateRect(hwnd_, nullptr, TRUE);
+    }
+}
+
+bool PreviewPane::loadHandler()
+{
+    using Microsoft::WRL::ComPtr;
+
+    if (host_ == nullptr) {
+        return false;
+    }
+    const std::wstring ext = L"." + extensionOf(entry_.name);
+    wchar_t clsidText[64] = {};
+    DWORD size = static_cast<DWORD>(std::size(clsidText));
+    if (FAILED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, ext.c_str(),
+                                 kPreviewHandlerKey, clsidText, &size))) {
+        return false;
+    }
+    CLSID clsid{};
+    if (FAILED(CLSIDFromString(clsidText, &clsid))) {
+        return false;
+    }
+    // Local server only: the handler runs in the prevhost.exe surrogate, so a crash or hang
+    // there cannot take this process down. Handlers that insist on in-proc fall back to Info.
+    ComPtr<IPreviewHandler> handler;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(handler.GetAddressOf())))) {
+        return false;
+    }
+    if (!initHandler(handler.Get(), entry_.path.c_str())) {
+        return false;
+    }
+    RECT rect{};
+    GetClientRect(hwnd_, &rect);
+    MoveWindow(host_, 0, 0, rect.right, rect.bottom, FALSE);
+    if (FAILED(handler->SetWindow(host_, &rect)) || FAILED(handler->DoPreview())) {
+        handler->Unload();
+        return false;
+    }
+    handler_ = handler.Detach();
+    ShowWindow(host_, SW_SHOWNA);
+    return true;
+}
+
+void PreviewPane::unloadHandler()
+{
+    if (handler_ != nullptr) {
+        IPreviewHandler* handler = handler_;
+        handler_ = nullptr;
+        handler->Unload();
+        handler->Release();
+    }
+    if (host_ != nullptr) {
+        ShowWindow(host_, SW_HIDE);
+    }
 }
 
 bool PreviewPane::loadImage(const Path& path)
@@ -392,9 +511,22 @@ LRESULT CALLBACK PreviewPane::windowProc(HWND hwnd, UINT message, WPARAM wParam,
     case WM_PAINT:
         self->paint();
         return 0;
+    case WM_TIMER:
+        if (wParam == kSettleTimer) {
+            self->onSettled();
+            return 0;
+        }
+        break;
     case WM_SIZE:
         if (self->edit_ != nullptr) {
             MoveWindow(self->edit_, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        }
+        if (self->host_ != nullptr) {
+            MoveWindow(self->host_, 0, 0, LOWORD(lParam), HIWORD(lParam), TRUE);
+        }
+        if (self->handler_ != nullptr) {
+            RECT rect{0, 0, LOWORD(lParam), HIWORD(lParam)};
+            self->handler_->SetRect(&rect);
         }
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
@@ -405,10 +537,16 @@ LRESULT CALLBACK PreviewPane::windowProc(HWND hwnd, UINT message, WPARAM wParam,
         }
         InvalidateRect(hwnd, nullptr, TRUE);
         return 0;
+    case WM_DESTROY:
+        // Runs before the child windows are destroyed, so the handler can unload cleanly.
+        KillTimer(hwnd, kSettleTimer);
+        self->unloadHandler();
+        break;
     case WM_NCDESTROY:
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         self->hwnd_ = nullptr;
         self->edit_ = nullptr;
+        self->host_ = nullptr;
         break;
     default:
         break;

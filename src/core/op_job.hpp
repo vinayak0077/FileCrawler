@@ -15,6 +15,7 @@ struct OpJob {
     std::atomic<bool> cancel{false};
     std::atomic<uint32_t> percent{0};
     Result<void> result = Ok();
+    Path created; // NewFile: full path the worker created; read after JOB_DONE
     std::vector<UndoItem> undo; // worker appends each successful Delete/Rename/Move; read after JOB_DONE
 };
 

@@ -57,3 +57,31 @@ FC_TEST(TabSetCloseLastTabIsIgnored) {
     tabs.close(5);
     FC_CHECK(tabs.count() == 1);
 }
+
+FC_TEST(TabSetMoveKeepsActiveTab) {
+    fc::TabSet tabs;
+    tabs.add(L"C:\\a");
+    tabs.add(L"C:\\b");
+    tabs.add(L"C:\\c");
+    tabs.add(L"C:\\d");
+
+    tabs.setActive(1);                       // b
+    tabs.move(0, 2);                         // b c a d
+    FC_CHECK(tabs.at(0).title == L"b" && tabs.at(1).title == L"c");
+    FC_CHECK(tabs.at(2).title == L"a" && tabs.at(3).title == L"d");
+    FC_CHECK(tabs.activeIndex() == 0);
+
+    tabs.move(3, 1);                         // b d c a
+    FC_CHECK(tabs.at(1).title == L"d" && tabs.activeIndex() == 0);
+
+    tabs.setActive(2);                       // c
+    tabs.move(0, 3);                         // d c a b
+    FC_CHECK(tabs.activeIndex() == 1 && tabs.active().title == L"c");
+
+    tabs.move(1, 3);                         // moving the active tab itself
+    FC_CHECK(tabs.activeIndex() == 3 && tabs.active().title == L"c");
+
+    tabs.move(2, 2);
+    tabs.move(9, 0);
+    FC_CHECK(tabs.count() == 4 && tabs.at(0).title == L"d");
+}

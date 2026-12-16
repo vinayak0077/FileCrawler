@@ -1,5 +1,6 @@
 #include "ui/main_window.hpp"
 #include "ui/icon_pack.hpp"
+#include "core/log.hpp"
 
 #include <commctrl.h>
 #include <dbt.h>
@@ -55,7 +56,7 @@ Result<void> MainWindow::create(HINSTANCE instance)
         windowClass.style = CS_HREDRAW | CS_VREDRAW;
         windowClass.lpfnWndProc = &MainWindow::windowProc;
         windowClass.hInstance = instance;
-        windowClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        windowClass.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1)); // assets/app.rc
         windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         windowClass.hbrBackground = reinterpret_cast<HBRUSH>(static_cast<INT_PTR>(COLOR_WINDOW + 1));
         windowClass.lpszClassName = kClassName;
@@ -92,6 +93,15 @@ Result<void> MainWindow::create(HINSTANCE instance)
                                   instance, nullptr);
     if (toolButton_ == nullptr) {
         return Fail(ErrorCode::IoError, L"CreateWindowExW failed for the tool button", GetLastError());
+    }
+    const auto makeOption = [this, instance](int id, const wchar_t* text) {
+        return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd_,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+    };
+    copyOnlyButton_ = makeOption(kCommandCrawlerCopyOnly, L"Copy the map only");
+    keepFileButton_ = makeOption(kCommandCrawlerKeepFile, L"Copy the map and save it in the project");
+    if (copyOnlyButton_ == nullptr || keepFileButton_ == nullptr) {
+        return Fail(ErrorCode::IoError, L"CreateWindowExW failed for the crawler options", GetLastError());
     }
     if (auto created = tabStrip_.create(hwnd_, instance); !created.ok()) {
         return created.error();
@@ -189,6 +199,9 @@ void MainWindow::showCrawlerPage(bool open)
     crawlerPage_ = open;
     SetWindowTextW(toolButton_, open ? L"Back to tools" : L"ProjectCrawler"); // also what screen readers say
     InvalidateRect(toolButton_, nullptr, TRUE);
+    for (const HWND option : {copyOnlyButton_, keepFileButton_}) {
+        ShowWindow(option, open ? SW_SHOW : SW_HIDE);
+    }
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
@@ -206,7 +219,7 @@ void MainWindow::paintSettings(HDC dc, const RECT& page) const
               DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     SetTextColor(dc, theme_.textMuted);
     RECT section{title.left, page.top + MulDiv(56, dpi, kBaseDpi), title.right, page.bottom};
-    DrawTextW(dc, crawlerPage_ ? L"No options yet." : L"TOOLS", -1, &section,
+    DrawTextW(dc, crawlerPage_ ? L"WHEN THE SPIDER ICON IS CLICKED" : L"TOOLS", -1, &section,
               DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, oldFont);
 }
@@ -235,6 +248,45 @@ void MainWindow::drawToolButton(const DRAWITEMSTRUCT& item) const
     SetTextColor(dc, theme_.text);
     DrawTextW(dc, crawlerPage_ ? L"Back to tools" : L"ProjectCrawler", -1, &r,
               DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
+// A radio-button row: the chosen option has a filled dot.
+void MainWindow::drawCrawlerOption(const DRAWITEMSTRUCT& item) const
+{
+    const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+    const auto scale = [dpi](int value) { return MulDiv(value, dpi, kBaseDpi); };
+    const HDC dc = item.hDC;
+    RECT r = item.rcItem;
+    const bool chosen = (item.hwndItem == keepFileButton_) == crawlerKeepsFile_;
+    SetDCBrushColor(dc, (item.itemState & ODS_SELECTED) != 0 ? theme_.hover : theme_.surface);
+    FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetDCBrushColor(dc, (item.itemState & ODS_FOCUS) != 0 ? theme_.accent : theme_.border);
+    FrameRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+
+    const int size = scale(14);
+    const int left = r.left + scale(12);
+    const int top = (r.top + r.bottom - size) / 2;
+    const HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+    const HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
+    SetDCPenColor(dc, chosen ? theme_.accent : theme_.textMuted);
+    SetDCBrushColor(dc, theme_.surface);
+    Ellipse(dc, left, top, left + size, top + size);
+    if (chosen) {
+        const int inset = scale(4);
+        SetDCBrushColor(dc, theme_.accent);
+        Ellipse(dc, left + inset, top + inset, left + size - inset, top + size - inset);
+    }
+    SelectObject(dc, oldPen);
+    SelectObject(dc, oldBrush);
+
+    wchar_t text[64]{};
+    GetWindowTextW(item.hwndItem, text, 64);
+    r.left = left + size + scale(12);
+    const HGDIOBJ oldFont = SelectObject(dc, font_ != nullptr ? font_ : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, theme_.text);
+    DrawTextW(dc, text, -1, &r, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     SelectObject(dc, oldFont);
 }
 
@@ -346,6 +398,10 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             drawToolButton(*item);
             return TRUE;
         }
+        if (item->hwndItem == copyOnlyButton_ || item->hwndItem == keepFileButton_) {
+            drawCrawlerOption(*item);
+            return TRUE;
+        }
         break;
     }
     case WM_INITMENUPOPUP:
@@ -363,7 +419,21 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             showCrawlerPage(!crawlerPage_);
             return 0;
         }
-        if (id >= kCommandBack && id <= kCommandSettings) {
+        if ((id == kCommandCrawlerCopyOnly || id == kCommandCrawlerKeepFile) && HIWORD(wParam) == BN_CLICKED) {
+            const bool keep = id == kCommandCrawlerKeepFile;
+            if (keep != crawlerKeepsFile_) {
+                crawlerKeepsFile_ = keep;
+                InvalidateRect(copyOnlyButton_, nullptr, TRUE);
+                InvalidateRect(keepFileButton_, nullptr, TRUE);
+                if (onCrawlerKeepsFileChanged) {
+                    onCrawlerKeepsFileChanged(keep);
+                }
+            }
+            return 0;
+        }
+        // 101..117 are everything App::start's onCommand handles; the crawler settings row
+        // (116) is handled above and must not be forwarded.
+        if (id >= kCommandBack && id <= kCommandUndo && id != kCommandCrawlerSettings) {
             if (onCommand) {
                 onCommand(id);
             }
@@ -453,6 +523,12 @@ void MainWindow::updateLayout()
     const LONG toolTop = layout_.listRect.top + MulDiv(84, dpi, kBaseDpi);
     place(toolButton_, RECT{toolLeft, toolTop, toolLeft + MulDiv(280, dpi, kBaseDpi),
                             toolTop + MulDiv(56, dpi, kBaseDpi)});
+    LONG optionTop = toolTop + MulDiv(72, dpi, kBaseDpi);
+    for (const HWND option : {copyOnlyButton_, keepFileButton_}) {
+        place(option, RECT{toolLeft, optionTop, toolLeft + MulDiv(360, dpi, kBaseDpi),
+                           optionTop + MulDiv(40, dpi, kBaseDpi)});
+        optionTop += MulDiv(48, dpi, kBaseDpi);
+    }
     place(fileList_.handle(), layout_.listRect);
     place(previewPane_.handle(), layout_.previewRect);
     place(statusBar_.handle(), layout_.statusBarRect);

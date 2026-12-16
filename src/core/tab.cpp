@@ -1,5 +1,6 @@
 #include "core/tab.hpp"
 
+#include <algorithm>
 #include <utility>
 
 namespace fc {
@@ -60,6 +61,26 @@ void TabSet::close(size_t index) {
         --active_;
     } else if (active_ >= tabs_.size()) {
         active_ = tabs_.size() - 1;
+    }
+}
+
+void TabSet::move(size_t from, size_t to) {
+    if (from >= tabs_.size() || to >= tabs_.size() || from == to) {
+        return;
+    }
+    const auto at = [this](size_t i) { return tabs_.begin() + static_cast<std::ptrdiff_t>(i); };
+    if (from < to) {
+        std::rotate(at(from), at(from + 1), at(to + 1));
+    } else {
+        std::rotate(at(to), at(from), at(from + 1));
+    }
+    // The active tab stays the same tab.
+    if (active_ == from) {
+        active_ = to;
+    } else if (from < active_ && active_ <= to) {
+        --active_;
+    } else if (to <= active_ && active_ < from) {
+        ++active_;
     }
 }
 

@@ -58,6 +58,9 @@ void sortEntries(std::vector<FileEntry>& entries, SortSpec spec)
         case SortColumn::Type:
             order = compareNoCase(extensionOf(a.name), extensionOf(b.name));
             break;
+        case SortColumn::Created:
+            order = compareNumbers(a.created, b.created);
+            break;
         }
         if (order == 0) {
             order = compareNoCase(a.name, b.name);

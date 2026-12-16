@@ -1,4 +1,5 @@
 #include "platform/directory_reader.hpp"
+#include "platform/recycle_bin_reader.hpp"
 
 #include <windows.h>
 
@@ -41,6 +42,9 @@ bool isExistingDirectory(const fc::Path& folder)
 // No reserve: Win32 has no cheap way to count entries before enumerating them.
 fc::Result<fc::Listing> DirectoryReader::read(const fc::Path& folder)
 {
+    if (isRecycleBin(folder)) {
+        return readRecycleBin();
+    }
     if (folder.empty()) {
         return Fail(ErrorCode::InvalidArgument, L"Folder path is empty");
     }
@@ -78,6 +82,7 @@ fc::Result<fc::Listing> DirectoryReader::read(const fc::Path& folder)
         entry.path = base + entry.name;
         entry.size = combine(data.nFileSizeHigh, data.nFileSizeLow);
         entry.modified = combine(data.ftLastWriteTime.dwHighDateTime, data.ftLastWriteTime.dwLowDateTime);
+        entry.created = combine(data.ftCreationTime.dwHighDateTime, data.ftCreationTime.dwLowDateTime);
         entry.attributes = data.dwFileAttributes;
         entry.isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         listing.entries.push_back(std::move(entry));

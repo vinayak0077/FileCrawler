@@ -6,7 +6,7 @@
 
 namespace fc {
 
-enum class SortColumn { Name, Size, Modified, Type };
+enum class SortColumn { Name, Size, Modified, Type, Created }; // values are also the Details column ids
 enum class SortDirection { Asc, Desc };
 
 struct SortSpec {

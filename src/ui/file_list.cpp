@@ -5,6 +5,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <cassert>
 #include <cwchar>
@@ -16,6 +17,7 @@
 #include "core/log.hpp"
 #include "ui/icon_pack.hpp"
 #include "platform/drag_source.hpp"
+#include "platform/image_size.hpp"
 
 #pragma comment(lib, "uxtheme.lib")
 
@@ -38,8 +40,28 @@ constexpr ColumnInfo kColumns[] = {
     {L"Size", 90, LVCFMT_RIGHT},
     {L"Modified", 150, LVCFMT_LEFT},
     {L"Type", 100, LVCFMT_LEFT},
+    {L"Created", 150, LVCFMT_LEFT},
+    {L"Dimensions", 110, LVCFMT_LEFT},
 };
 constexpr int kColumnCount = static_cast<int>(std::size(kColumns));
+// A column id is its index in kColumns (and its SortColumn value, where it has one); the header shows kOrder.
+constexpr int kDimensionsColumn = 5;
+constexpr int kOrder[] = {0, 1, 2, 4, 3, 5};
+constexpr size_t kDimsCacheMax = 1024;
+
+// A This PC row with real numbers behind it (not a disc, not a drive we skipped).
+bool hasSpace(const FileEntry& entry)
+{
+    return entry.driveType != 0 && entry.driveType != DRIVE_CDROM && entry.size > 0;
+}
+
+const wchar_t* columnTitle(int column, const Path& folder)
+{
+    if (isRecycleBin(folder) && column == 2) return L"Date deleted";
+    if (isRecycleBin(folder) && column == 3) return L"Original location";
+    if (isThisPc(folder) && column == 2) return L"Free space";
+    return kColumns[column].title;
+}
 
 // Image list slots: a transparent one (a thumbnail is drawn over it), then two placeholders.
 constexpr int kImageBlank = 0;
@@ -121,8 +143,76 @@ int typeImage(const FileEntry& entry)
     }
     return entry.isDirectory ? kImageFolder : kImageFile;
 }
+// Name of the icon file for an image list index from typeImage().
+const wchar_t* packName(int image)
+{
+    if (image == kImageFolder) return L"folder_a";
+    if (image == kImageFile) return L"file";
+    return kTypeIcons[image - kImageFile - 1].icon;
+}
+
+// Composites an icon into dest (premultiplied ARGB, side x side) at (x0, y0). DrawIconEx does not write
+// alpha into a DIB, so the icon is drawn on black and on white and alpha is recovered from the
+// difference. That works for any icon format.
+void blendIcon(uint32_t* dest, int side, HICON icon, int px, int x0, int y0)
+{
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = px;
+    info.bmiHeader.biHeight = -px;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    HDC dc = CreateCompatibleDC(nullptr);
+    void* blackBits = nullptr;
+    void* whiteBits = nullptr;
+    HBITMAP black = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &blackBits, nullptr, 0);
+    HBITMAP white = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &whiteBits, nullptr, 0);
+    if (black != nullptr && white != nullptr) {
+        const size_t pixels = static_cast<size_t>(px) * static_cast<size_t>(px);
+        std::memset(whiteBits, 0xFF, pixels * 4);
+        HGDIOBJ old = SelectObject(dc, black);
+        DrawIconEx(dc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, white);
+        DrawIconEx(dc, 0, 0, icon, px, px, 0, nullptr, DI_NORMAL);
+        SelectObject(dc, old);
+        const auto* onBlack = static_cast<const uint32_t*>(blackBits);
+        const auto* onWhite = static_cast<const uint32_t*>(whiteBits);
+        for (int y = 0; y < px; ++y) {
+            for (int x = 0; x < px; ++x) {
+                const size_t i = static_cast<size_t>(y) * static_cast<size_t>(px) + static_cast<size_t>(x);
+                const int dx = x0 + x;
+                const int dy = y0 + y;
+                if (dx >= side || dy >= side) {
+                    continue;
+                }
+                int gap = 255; // white minus black, smallest over B, G, R: 255 - alpha
+                for (int shift = 0; shift <= 16; shift += 8) {
+                    gap = std::min(gap, static_cast<int>((onWhite[i] >> shift) & 255u) -
+                                            static_cast<int>((onBlack[i] >> shift) & 255u));
+                }
+                const uint32_t a = static_cast<uint32_t>(std::clamp(255 - gap, 0, 255));
+                if (a == 0) {
+                    continue;
+                }
+                uint32_t& d = dest[static_cast<size_t>(dy) * static_cast<size_t>(side) + static_cast<size_t>(dx)];
+                uint32_t out = 0;
+                for (int shift = 0; shift <= 24; shift += 8) { // the black render is already premultiplied
+                    const uint32_t s = shift == 24 ? a : (onBlack[i] >> shift) & 255u;
+                    out |= std::min(255u, s + ((d >> shift) & 255u) * (255u - a) / 255u) << shift;
+                }
+                d = out;
+            }
+        }
+    }
+    if (black != nullptr) DeleteObject(black);
+    if (white != nullptr) DeleteObject(white);
+    DeleteDC(dc);
+}
+
 constexpr int kMaxThumbRequests = 256;
 constexpr UINT_PTR kGlowTimer = 0xF10;
+constexpr UINT_PTR kRenameTimer = 0xF11;
 constexpr float kGlowMs = 180.0f;
 
 // Icon size at 96 DPI, in ViewMode order (Details has its own list).
@@ -161,6 +251,11 @@ std::wstring formatDate(uint64_t ticks)
 
 std::wstring typeOf(const FileEntry& entry)
 {
+    if ((entry.attributes & FILE_ATTRIBUTE_VIRTUAL) != 0) { // Recycle Bin: the Type column shows the original folder
+        const size_t slash = entry.path.find_last_of(L'\\');
+        std::wstring origin = entry.path.substr(0, slash == std::wstring::npos ? 0 : slash);
+        return origin.size() == 2 ? origin + L'\\' : origin;
+    }
     if (entry.isDirectory) {
         return L"File folder";
     }
@@ -307,6 +402,9 @@ void groupRows(std::vector<FileEntry>& entries, GroupBy by, SortDirection direct
 
 bool wantsThumbnail(const FileEntry& entry)
 {
+    if ((entry.attributes & FILE_ATTRIBUTE_VIRTUAL) != 0) { // Recycle Bin item: its path is not a real file
+        return false;
+    }
     if (entry.isDirectory) {
         return false;
     }
@@ -372,11 +470,21 @@ HIMAGELIST makeImageList(int size)
 
 std::wstring cellText(const FileEntry& entry, int column)
 {
+    if (entry.driveType != 0) { // a This PC row: Size = total, Modified column = free space
+        switch (column) {
+        case 0: return entry.name;
+        case 1: return entry.size > 0 ? formatSize(entry.size) : std::wstring();
+        case 2: return hasSpace(entry) ? formatSize(entry.freeBytes) + L" free" : std::wstring();
+        case 3: return driveTypeName(entry.driveType);
+        default: return {};
+        }
+    }
     switch (column) {
     case 0: return entry.name;
     case 1: return entry.isDirectory ? std::wstring() : formatSize(entry.size);
     case 2: return formatDate(entry.modified);
     case 3: return typeOf(entry);
+    case 4: return formatDate(entry.created);
     default: return {};
     }
 }
@@ -433,7 +541,7 @@ Result<void> FileList::create(HWND parent, HINSTANCE instance)
     assert(check.size() == 4 && check[0].name == L"P (1)" && check[3].name == L"apple");
 #endif
     hwnd_ = CreateWindowExW(0, WC_LISTVIEWW, L"",
-                            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_TABSTOP |
+                            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_TABSTOP |
                                 LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS |
                                 LVS_AUTOARRANGE | LVS_SHAREIMAGELISTS, // we destroy the image lists
                             0, 0, 0, 0, parent, nullptr, instance, nullptr);
@@ -458,15 +566,7 @@ Result<void> FileList::create(HWND parent, HINSTANCE instance)
     // Thumbnails are made once at the largest view's size and scaled down for the others.
     worker_.start(parent, std::min(scale(kViewIconSize[0]), 256));
 
-    for (int i = 0; i < kColumnCount; ++i) {
-        LVCOLUMNW column{};
-        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
-        column.fmt = kColumns[i].format;
-        column.cx = scale(kColumns[i].width);
-        column.pszText = const_cast<wchar_t*>(kColumns[i].title);
-        column.iSubItem = i;
-        ListView_InsertColumn(hwnd_, i, &column);
-    }
+    applyColumns();
 
     SetWindowSubclass(hwnd_, &FileList::subclassProc, 1, reinterpret_cast<DWORD_PTR>(this));
     SetWindowSubclass(ListView_GetHeader(hwnd_), &FileList::headerProc, 2,
@@ -507,6 +607,7 @@ void FileList::setBounds(const RECT& bounds)
         MoveWindow(hwnd_, bounds.left, bounds.top, bounds.right - bounds.left,
                    bounds.bottom - bounds.top, TRUE);
     }
+    positionEdit();
 }
 
 void FileList::setTheme(const Theme& theme)
@@ -521,10 +622,25 @@ void FileList::setTheme(const Theme& theme)
 
 void FileList::setListing(const Listing& listing)
 {
+    const bool wasBin = isRecycleBin(folder_);
     loadState_ = LoadState::Idle; // new rows replace whatever was pending
     entries_ = listing.entries;
+    if (!showHidden_ && !isRecycleBin(listing.folder)) {
+        std::erase_if(entries_, [](const FileEntry& entry) {
+            return (entry.attributes & FILE_ATTRIBUTE_HIDDEN) != 0;
+        });
+    }
     hasHeaders_ = false;
     folder_ = listing.folder;
+    if (isRecycleBin(folder_) != wasBin) { // Type holds the original location there, which needs room
+        const int width = scale(wasBin ? kColumns[3].width : 320);
+        if (const int position = positionOf(3); position >= 0) {
+            ListView_SetColumnWidth(hwnd_, position, width);
+        } else {
+            colWidth_[3] = width; // applied when Type is shown again
+        }
+        InvalidateRect(ListView_GetHeader(hwnd_), nullptr, FALSE);
+    }
     dropRow_ = -1;
     hotRow_ = -1;
     glow_.clear();
@@ -535,6 +651,7 @@ void FileList::setListing(const Listing& listing)
                             mode_ == ViewMode::Details || mode_ == ViewMode::List ? LVSICF_NOSCROLL : 0);
     InvalidateRect(hwnd_, nullptr, FALSE);
     requestVisible();
+    positionEdit();
 }
 
 void FileList::setViewMode(ViewMode mode)
@@ -542,6 +659,7 @@ void FileList::setViewMode(ViewMode mode)
     if (hwnd_ == nullptr || mode == mode_) {
         return;
     }
+    endRename(false, false);
     const bool wasDetails = mode_ == ViewMode::Details;
     if (wasDetails) {
         nameWidth_ = ListView_GetColumnWidth(hwnd_, 0);
@@ -589,6 +707,9 @@ void FileList::setLoadState(LoadState state)
     const bool wasIdle = loadState_ == LoadState::Idle;
     const bool wasMessage = loadState_ == LoadState::Loading;
     loadState_ = state;
+    if (state == LoadState::Loading) {
+        endRename(false, false);
+    }
     if (state != LoadState::Idle) {
         setDropRow(-1);
     }
@@ -668,7 +789,17 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
             ListView_EnsureVisible(hwnd_, std::clamp(topIndex, 0, count - 1), FALSE);
         }
 
-        const std::wstring name(selectedName);
+        std::wstring name(selectedName);
+        if (!renamedFrom_.empty()) { // just renamed here: follow the file to its new name
+            const auto renamed = std::find_if(entries_.begin(), entries_.end(), [&](const FileEntry& e) {
+                return _wcsicmp(e.name.c_str(), renamedTo_.c_str()) == 0;
+            });
+            if (renamed != entries_.end() && _wcsicmp(name.c_str(), renamedFrom_.c_str()) == 0) {
+                name = renamedTo_;
+            }
+            renamedFrom_.clear();
+            renamedTo_.clear();
+        }
         for (int i = 0; i < count && !name.empty(); ++i) {
             if (!isHeader(i) && _wcsicmp(entries_[static_cast<size_t>(i)].name.c_str(), name.c_str()) == 0) {
                 ListView_SetItemState(hwnd_, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -686,6 +817,262 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
     }
     updateHotRow();
     requestVisible();
+}
+
+bool FileList::nameRect(int row, RECT& text) const
+{
+    RECT bounds{};
+    if (!itemCell(row, bounds)) {
+        return false;
+    }
+    const int pad = scaledMetrics(dpi_).padding;
+    if (mode_ == ViewMode::Details) {
+        RECT cell{};
+        if (!Header_GetItemRect(ListView_GetHeader(hwnd_), 0, &cell)) {
+            return false;
+        }
+        text = {bounds.left + scale(10) + thumbSize_ + pad, bounds.top, bounds.left + cell.right - pad,
+                bounds.bottom};
+    } else if (mode_ <= ViewMode::Medium) {
+        RECT label{};
+        if (!ListView_GetItemRect(hwnd_, row, &label, LVIR_LABEL)) {
+            return false;
+        }
+        text = {bounds.left + pad, label.top, bounds.right - pad, label.bottom};
+    } else {
+        text = {bounds.left + pad + iconPx_ + pad, bounds.top, bounds.right - pad, bounds.bottom};
+    }
+    return true;
+}
+
+bool FileList::editBox(int row, RECT& box) const
+{
+    RECT text{};
+    if (!nameRect(row, text)) {
+        return false;
+    }
+    if (mode_ <= ViewMode::Medium) { // multi-line, centered under the icon, up to 3 lines
+        box = {text.left, text.top, text.right, text.top + 3 * editLine_ + scale(6)};
+        return true;
+    }
+    const int height = editLine_ + scale(6);
+    const int left = text.left - scale(4);
+    box = {left, text.top + (text.bottom - text.top - height) / 2, std::max<int>(text.right, left + scale(120)),
+           0};
+    box.bottom = box.top + height;
+    return true;
+}
+
+// True if the point is on the name text itself (not the icon or the empty part of the cell).
+bool FileList::onNameText(int row, POINT client) const
+{
+    RECT text{};
+    if (!nameRect(row, text)) {
+        return false;
+    }
+    const std::wstring name = displayName(entries_[static_cast<size_t>(row)]);
+    const HDC dc = GetDC(hwnd_);
+    const HGDIOBJ old = SelectObject(dc, uiFont_);
+    SIZE size{};
+    GetTextExtentPoint32W(dc, name.c_str(), static_cast<int>(name.size()), &size);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd_, dc);
+    const int width = std::min<int>(size.cx, text.right - text.left);
+    if (mode_ <= ViewMode::Medium) {
+        text.left += (text.right - text.left - width) / 2;
+    }
+    text.right = text.left + width;
+    return PtInRect(&text, client) != FALSE;
+}
+
+// Files lose the part after the last dot; folders, group headers and ".gitignore" keep their name.
+std::wstring FileList::displayName(const FileEntry& entry) const
+{
+    if (showExtensions_ || entry.isDirectory || entry.path.empty()) {
+        return entry.name;
+    }
+    const size_t dot = entry.name.find_last_of(L'.');
+    return dot == std::wstring::npos || dot == 0 ? entry.name : entry.name.substr(0, dot);
+}
+
+bool FileList::beginRename()
+{
+    if (isRecycleBin(folder_) || isThisPc(folder_)) {
+        return false;
+    }
+    if (hwnd_ == nullptr || edit_ != nullptr || loadState_ != LoadState::Idle || selectedCount() != 1) {
+        return false;
+    }
+    const int row = ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED);
+    if (row < 0 || static_cast<size_t>(row) >= entries_.size() || isHeader(row)) {
+        return false;
+    }
+    const FileEntry& entry = entries_[static_cast<size_t>(row)];
+    ListView_EnsureVisible(hwnd_, row, FALSE);
+
+    const HDC dc = GetDC(hwnd_);
+    const HGDIOBJ old = SelectObject(dc, uiFont_);
+    TEXTMETRICW metric{};
+    GetTextMetricsW(dc, &metric);
+    SelectObject(dc, old);
+    ReleaseDC(hwnd_, dc);
+    editLine_ = metric.tmHeight;
+
+    RECT box{};
+    if (!editBox(row, box)) {
+        return false;
+    }
+    const bool multiline = mode_ <= ViewMode::Medium;
+    const DWORD style = WS_CHILD | WS_VISIBLE | WS_BORDER |
+        (multiline ? ES_MULTILINE | ES_AUTOVSCROLL | ES_CENTER : ES_AUTOHSCROLL | ES_LEFT);
+    edit_ = CreateWindowExW(0, L"EDIT", entry.name.c_str(), style, box.left, box.top, box.right - box.left,
+                            box.bottom - box.top, hwnd_, nullptr,
+                            reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE)), nullptr);
+    if (edit_ == nullptr) {
+        return false;
+    }
+    editRow_ = row;
+    editPath_ = entry.path;
+    editOld_ = entry.name;
+    editBrush_ = CreateSolidBrush(theme_.bg);
+    SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), FALSE);
+    SendMessageW(edit_, EM_LIMITTEXT, 255, 0);
+    SetWindowSubclass(edit_, &FileList::editProc, 3, reinterpret_cast<DWORD_PTR>(this));
+    // Files: select the name without its extension. A leading dot (".gitignore") is not an extension.
+    const size_t dot = entry.name.find_last_of(L'.');
+    const bool stem = !entry.isDirectory && dot != std::wstring::npos && dot > 0;
+    SendMessageW(edit_, EM_SETSEL, 0, stem ? static_cast<LPARAM>(dot) : -1);
+    SetFocus(edit_);
+    return true;
+}
+
+void FileList::endRename(bool commit, bool restoreFocus)
+{
+    if (edit_ == nullptr) {
+        return;
+    }
+    const HWND edit = std::exchange(edit_, nullptr); // also stops re-entry from WM_KILLFOCUS
+    std::wstring name(static_cast<size_t>(GetWindowTextLengthW(edit)), L'\0');
+    GetWindowTextW(edit, name.data(), static_cast<int>(name.size()) + 1);
+    DestroyWindow(edit);
+    DeleteObject(editBrush_);
+    editBrush_ = nullptr;
+    if (restoreFocus) {
+        SetFocus(hwnd_);
+    }
+    const Path path = std::move(editPath_);
+    if (commit && !name.empty() && name != editOld_ && onRename) {
+        renamedFrom_ = editOld_;
+        renamedTo_ = name;
+        onRename(path, name); // may show an error box; the edit is already gone
+    }
+    if (onRenameEnded) {
+        onRenameEnded();
+    }
+}
+
+void FileList::positionEdit()
+{
+    if (edit_ == nullptr) {
+        return;
+    }
+    // A refresh can move or remove the row; find the file again by path.
+    if (editRow_ < 0 || static_cast<size_t>(editRow_) >= entries_.size() ||
+        entries_[static_cast<size_t>(editRow_)].path != editPath_) {
+        editRow_ = -1;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].path == editPath_) {
+                editRow_ = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    RECT box{};
+    if (editRow_ < 0 || !editBox(editRow_, box)) {
+        endRename(false, false); // the file is gone
+        return;
+    }
+    SetWindowPos(edit_, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// Slow-click detection and edit colors. Returns true if the message is fully handled.
+bool FileList::handleRenameMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result)
+{
+    switch (message) {
+    case WM_LBUTTONDOWN: {
+        KillTimer(hwnd_, kRenameTimer);
+        const POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const int row = rowAtClient(at);
+        slowRow_ = -1;
+        if (row >= 0 && edit_ == nullptr && loadState_ == LoadState::Idle && GetFocus() == hwnd_ &&
+            (wParam & (MK_CONTROL | MK_SHIFT)) == 0 && selectedCount() == 1 &&
+            (ListView_GetItemState(hwnd_, row, LVIS_SELECTED) & LVIS_SELECTED) != 0 && onNameText(row, at)) {
+            slowRow_ = row; // the click is on the name of the only selected row
+        }
+        return false;
+    }
+    case WM_LBUTTONUP:
+        if (slowRow_ >= 0 && rowAtClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) == slowRow_) {
+            SetTimer(hwnd_, kRenameTimer, GetDoubleClickTime(), nullptr); // one shot
+        }
+        return false;
+    case WM_LBUTTONDBLCLK:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_KEYDOWN:
+        KillTimer(hwnd_, kRenameTimer);
+        return false;
+    case WM_TIMER:
+        if (wParam != kRenameTimer) {
+            return false;
+        }
+        KillTimer(hwnd_, kRenameTimer);
+        if (slowRow_ >= 0 && selectedCount() == 1 && ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED) == slowRow_) {
+            beginRename();
+        }
+        slowRow_ = -1;
+        result = 0;
+        return true;
+    case WM_CTLCOLOREDIT:
+        if (edit_ != nullptr && reinterpret_cast<HWND>(lParam) == edit_) {
+            SetTextColor(reinterpret_cast<HDC>(wParam), theme_.text);
+            SetBkColor(reinterpret_cast<HDC>(wParam), theme_.bg);
+            result = reinterpret_cast<LRESULT>(editBrush_);
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+LRESULT CALLBACK FileList::editProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                    UINT_PTR subclassId, DWORD_PTR refData)
+{
+    auto* self = reinterpret_cast<FileList*>(refData);
+    switch (message) {
+    case WM_KEYDOWN:
+        if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
+            self->endRename(wParam == VK_RETURN, true);
+            return 0;
+        }
+        break;
+    case WM_CHAR:
+        if (wParam == L'\r' || wParam == 0x1b) {
+            return 0; // no beep, and no newline in the multi-line box
+        }
+        break;
+    case WM_KILLFOCUS:
+        if (self->edit_ == hwnd) {
+            self->endRename(true, false); // clicking away commits, as in Explorer
+            return 0;
+        }
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, &FileList::editProc, subclassId);
+        break;
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
 }
 
 bool FileList::handleNotify(NMHDR* header, LRESULT& result)
@@ -745,6 +1132,9 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
         notifySelection();
         return true;
     }
+    case LVN_ENDSCROLL:
+        positionEdit();
+        return false;
     case NM_CUSTOMDRAW: {
         auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(header);
         switch (draw->nmcd.dwDrawStage) {
@@ -839,7 +1229,11 @@ void FileList::fillDispInfo(NMLVDISPINFOW& info)
     if ((item.mask & LVIF_TEXT) == 0 || item.cchTextMax <= 0) {
         return;
     }
-    const std::wstring text = groupHeader && item.iSubItem != 0 ? std::wstring() : cellText(entry, item.iSubItem);
+    const int id = item.iSubItem >= 0 && item.iSubItem < colCount_ ? cols_[item.iSubItem] : -1;
+    const std::wstring text = groupHeader && item.iSubItem != 0 ? std::wstring()
+                              : item.iSubItem == 0              ? displayName(entry)
+                              : id == kDimensionsColumn         ? dimensionsText(entry, false)
+                                                                : cellText(entry, id);
     wcsncpy_s(item.pszText, static_cast<size_t>(item.cchTextMax), text.c_str(), _TRUNCATE);
 }
 
@@ -988,7 +1382,8 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
 
     SetBkMode(dc, TRANSPARENT);
     const HWND header = ListView_GetHeader(hwnd_);
-    for (int column = 0; column < kColumnCount; ++column) {
+    for (int column = 0; column < colCount_; ++column) {
+        const int id = cols_[column];
         RECT cell{};
         if (!Header_GetItemRect(header, column, &cell)) {
             continue;
@@ -1011,11 +1406,27 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
             drawThumbnail(draw, icon);
             SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
         }
-        const std::wstring value = cellText(entry, column);
+        const bool usage = id == 2 && hasSpace(entry);
+        if (usage) {
+            text.bottom -= scale(8); // room for the bar under the text
+        }
+        const std::wstring value = column == 0              ? displayName(entry)
+                                   : id == kDimensionsColumn ? dimensionsText(entry, true)
+                                                             : cellText(entry, id);
         SetTextColor(dc, column == 0 ? theme_.text : theme_.textMuted);
         DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
-                      (kColumns[column].format == LVCFMT_RIGHT ? DT_RIGHT : DT_LEFT));
+                      (kColumns[id].format == LVCFMT_RIGHT ? DT_RIGHT : DT_LEFT));
+        if (usage) {
+            const int width = text.right - text.left;
+            const int used = static_cast<int>(static_cast<uint64_t>(width) *
+                                              (entry.size - std::min(entry.freeBytes, entry.size)) / entry.size);
+            const RECT track{text.left, row.bottom - scale(9), text.right, row.bottom - scale(5)};
+            fillRect(dc, track, blend(theme_.bg, theme_.textMuted, 35));
+            RECT fill = track;
+            fill.right = track.left + used;
+            fillRect(dc, fill, used * 10 > width * 9 ? RGB(232, 72, 72) : theme_.accent); // red above 90%
+        }
         RestoreDC(dc, cellState);
     }
     RestoreDC(dc, saved);
@@ -1080,7 +1491,8 @@ void FileList::drawTile(const NMCUSTOMDRAW& draw)
     SelectObject(dc, uiFont_);
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, blend(theme_.text, faintTeal, static_cast<int>(strength * 100.0f)));
-    DrawTextW(dc, entry.name.c_str(), static_cast<int>(entry.name.size()), &text,
+    const std::wstring shown = displayName(entry);
+    DrawTextW(dc, shown.c_str(), static_cast<int>(shown.size()), &text,
               DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
                   (below ? DT_CENTER | DT_TOP : DT_LEFT | DT_VCENTER));
     RestoreDC(dc, saved);
@@ -1203,7 +1615,7 @@ void FileList::paintHeader(HWND header)
     const Metrics metrics = scaledMetrics(dpi_);
     const int line = metrics.focusRingWidth; // 1 px, scaled
     fillRect(dc, client, theme_.surface);
-    for (int i = 0; i < kColumnCount; ++i) {
+    for (int i = 0; i < colCount_; ++i) {
         RECT item{};
         if (!Header_GetItemRect(header, i, &item)) {
             continue;
@@ -1217,9 +1629,9 @@ void FileList::paintHeader(HWND header)
 
         RECT text{item.left + (i == 0 ? scale(10) : metrics.padding), item.top,
                   item.right - metrics.padding, item.bottom};
-        const bool right = kColumns[i].format == LVCFMT_RIGHT;
+        const bool right = kColumns[cols_[i]].format == LVCFMT_RIGHT;
         SetTextColor(dc, theme_.textMuted);
-        if (i == static_cast<int>(sortSpec_.column)) {
+        if (cols_[i] == static_cast<int>(sortSpec_.column)) {
             // Chevron sits on the side opposite the text alignment, so the two never overlap.
             RECT arrow = text;
             if (right) {
@@ -1237,7 +1649,7 @@ void FileList::paintHeader(HWND header)
             SetTextColor(dc, theme_.textMuted);
         }
         SelectObject(dc, uiFont_);
-        DrawTextW(dc, kColumns[i].title, -1, &text,
+        DrawTextW(dc, columnTitle(cols_[i], folder_), -1, &text,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
                       (right ? DT_RIGHT : DT_LEFT));
     }
@@ -1293,6 +1705,14 @@ LRESULT CALLBACK FileList::headerProc(HWND hwnd, UINT message, WPARAM wParam, LP
     case WM_MOUSELEAVE:
         self->setHeaderHot(hwnd, -1);
         break;
+    case WM_CONTEXTMENU: {
+        POINT at{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (lParam == -1) {
+            GetCursorPos(&at); // keyboard-invoked
+        }
+        self->showColumnMenu(at);
+        return 0;
+    }
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, &FileList::headerProc, subclassId);
         break;
@@ -1313,12 +1733,111 @@ void FileList::notifySelection()
     onSelectionChanged(valid ? &entries_[static_cast<size_t>(first)] : nullptr);
 }
 
-void FileList::sortBy(int column)
+void FileList::setColumns(uint32_t mask)
 {
-    if (column < 0 || column >= kColumnCount) {
+    columnMask_ = (mask | 1u) & ((1u << kColumnCount) - 1); // Name stays
+    if (hwnd_ != nullptr) {
+        applyColumns();
+    }
+}
+
+int FileList::positionOf(int id) const
+{
+    for (int i = 0; i < colCount_; ++i) {
+        if (cols_[i] == id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+void FileList::applyColumns()
+{
+    static_assert(kColumnCount == kMaxColumns);
+    endRename(false, false);
+    for (int i = 0; i < colCount_; ++i) {
+        colWidth_[cols_[i]] = ListView_GetColumnWidth(hwnd_, i);
+    }
+    if (colCount_ > 0 && mode_ != ViewMode::Details) {
+        colWidth_[0] = nameWidth_; // Name is not at its Details width in the other views
+    }
+    while (ListView_DeleteColumn(hwnd_, 0)) {
+    }
+    colCount_ = 0;
+    for (const int id : kOrder) {
+        if ((columnMask_ & (1u << id)) == 0) {
+            continue;
+        }
+        LVCOLUMNW column{};
+        column.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_FMT | LVCF_SUBITEM;
+        column.fmt = kColumns[id].format;
+        column.cx = colWidth_[id] > 0 ? colWidth_[id] : scale(kColumns[id].width);
+        column.pszText = const_cast<wchar_t*>(kColumns[id].title);
+        column.iSubItem = colCount_;
+        ListView_InsertColumn(hwnd_, colCount_, &column);
+        cols_[colCount_++] = id;
+    }
+    if (mode_ == ViewMode::List) {
+        ListView_SetColumnWidth(hwnd_, 0, scale(240));
+    }
+    headerHot_ = -1;
+    headerPressed_ = -1;
+    updateHeaderArrows();
+    InvalidateRect(ListView_GetHeader(hwnd_), nullptr, FALSE);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void FileList::showColumnMenu(POINT screen)
+{
+    const HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
         return;
     }
-    const auto clicked = static_cast<SortColumn>(column);
+    for (const int id : kOrder) {
+        const UINT flags = MF_STRING | ((columnMask_ >> id) & 1u ? MF_CHECKED : 0) | (id == 0 ? MF_GRAYED : 0);
+        AppendMenuW(menu, flags, static_cast<UINT_PTR>(id + 1), columnTitle(id, folder_));
+    }
+    const int chosen = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, screen.x, screen.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+    if (chosen > 0) {
+        setColumns(columnMask_ ^ (1u << (chosen - 1)));
+        if (onColumnsChanged) {
+            onColumnsChanged(columnMask_);
+        }
+    }
+}
+
+std::wstring FileList::dimensionsText(const FileEntry& entry, bool read)
+{
+    if (entry.path.empty() || entry.isDirectory || (entry.attributes & FILE_ATTRIBUTE_VIRTUAL) != 0 ||
+        !platform::hasImageExtension(entry.name)) {
+        return {};
+    }
+    auto found = dims_.find(entry.path);
+    if (found == dims_.end() || found->second.modified != entry.modified) {
+        if (!read) {
+            return {};
+        }
+        if (dims_.size() >= kDimsCacheMax) {
+            dims_.clear(); // shortcut: flush all when full; use an LRU if big folders re-read too often
+        }
+        const platform::ImageSize size = platform::readImageSize(entry.path);
+        found = dims_.insert_or_assign(entry.path, Dimensions{entry.modified, size.width, size.height}).first;
+    }
+    if (found->second.width == 0) {
+        return {};
+    }
+    wchar_t buffer[32] = {};
+    swprintf_s(buffer, L"%u x %u", found->second.width, found->second.height);
+    return buffer;
+}
+
+void FileList::sortBy(int column)
+{
+    if (column < 0 || column >= colCount_ || cols_[column] == kDimensionsColumn) {
+        return; // shortcut: no Dimensions sort, it would read every image header; sort by Size or Name instead
+    }
+    const auto clicked = static_cast<SortColumn>(cols_[column]);
     SortSpec spec{clicked, SortDirection::Asc, sortSpec_.foldersFirst};
     if (clicked == sortSpec_.column && sortSpec_.direction == SortDirection::Asc) {
         spec.direction = SortDirection::Desc;
@@ -1404,20 +1923,78 @@ void FileList::updateHeaderArrows()
 {
     const HWND header = ListView_GetHeader(hwnd_);
     const int current = static_cast<int>(sortSpec_.column);
-    for (int i = 0; i < kColumnCount; ++i) {
+    for (int i = 0; i < colCount_; ++i) {
         HDITEMW item{};
         item.mask = HDI_FORMAT;
         Header_GetItem(header, i, &item);
         item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
-        if (i == current) {
+        if (cols_[i] == current) {
             item.fmt |= sortSpec_.direction == SortDirection::Asc ? HDF_SORTUP : HDF_SORTDOWN;
         }
         Header_SetItem(header, i, &item);
     }
 }
 
+// Up to 3 stacked icons, back to front, so the cursor carries what is being dragged.
+HBITMAP FileList::dragImage(SIZE& size) const
+{
+    int images[3];
+    bool dir[3];
+    int count = 0;
+    int folderImage = 0, fileImage = 0; // first image of each kind, 0 = none
+    for (int row : selectedIndices()) {
+        if (isHeader(row)) {
+            continue;
+        }
+        const FileEntry& entry = entries_[static_cast<size_t>(row)];
+        const int image = typeImage(entry);
+        int& first = entry.isDirectory ? folderImage : fileImage;
+        if (first == 0) {
+            first = image;
+        }
+        if (count < 3) {
+            dir[count] = entry.isDirectory;
+            images[count++] = image;
+        }
+    }
+    if (count == 0) {
+        return nullptr;
+    }
+    // A mixed selection must look mixed even when its first three items are the same kind.
+    if (folderImage != 0 && fileImage != 0 &&
+        std::all_of(dir, dir + count, [&](bool d) { return d == dir[0]; })) {
+        images[0] = dir[0] ? fileImage : folderImage;
+    }
+
+    const int px = dpi_ > 120 ? 48 : 32; // sizes that exist in assets/icons
+    const int step = px / 4;
+    const int side = px + (count - 1) * step;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = side;
+    info.bmiHeader.biHeight = -side;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0); // starts transparent
+    if (bitmap != nullptr) {
+        for (int i = 0; i < count; ++i) { // back to front
+            if (HICON icon = IconPack::load(packName(images[i]), px)) {
+                blendIcon(static_cast<uint32_t*>(bits), side, icon, px, i * step, i * step);
+                DestroyIcon(icon);
+            }
+        }
+        size = {side, side};
+    }
+    return bitmap;
+}
+
 void FileList::beginDrag(int item)
 {
+    if (isRecycleBin(folder_) || isThisPc(folder_)) {
+        return;
+    }
     if (loadState_ != LoadState::Idle) {
         return;
     }
@@ -1431,7 +2008,9 @@ void FileList::beginDrag(int item)
         return;
     }
     dragging_ = true;
-    const DWORD effect = platform::DragSource::startDrag(paths);
+    SIZE imageSize{};
+    HBITMAP image = dragImage(imageSize); // before the call: argument order is unspecified
+    const DWORD effect = platform::DragSource::startDrag(paths, image, imageSize);
     dragging_ = false;
     setDropRow(-1);
     if (onDragFinished) {
@@ -1572,6 +2151,9 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
                                         UINT_PTR subclassId, DWORD_PTR refData)
 {
     auto* self = reinterpret_cast<FileList*>(refData);
+    if (LRESULT handled = 0; self->handleRenameMessage(message, wParam, lParam, handled)) {
+        return handled;
+    }
     switch (message) {
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
@@ -1686,6 +2268,9 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         break;
     case WM_NCDESTROY:
         self->releaseDropTarget();
+        DeleteObject(self->editBrush_); // the edit child is already gone
+        self->editBrush_ = nullptr;
+        self->edit_ = nullptr;
         RemoveWindowSubclass(hwnd, &FileList::subclassProc, subclassId);
         self->hwnd_ = nullptr;
         ImageList_Destroy(self->icons_);

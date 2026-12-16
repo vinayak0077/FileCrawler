@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "core/folder_tree.hpp"
 #include "core/path.hpp"
 #include "core/result.hpp"
 #include "ui/theme.hpp"
@@ -41,6 +42,14 @@ private:
         const wchar_t* iconName = nullptr; // IconPack name, so icons can be reloaded when the DPI changes
     };
 
+    struct Drive {
+        wchar_t letter;
+        std::wstring label;
+        HICON icon;
+        const wchar_t* iconName;
+    };
+
+    static bool loadFolders(const fc::Path& folder, std::vector<std::wstring>& names);
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT handleMessage(UINT msg, WPARAM wParam, LPARAM lParam);
     void paint(HDC dc, const RECT& clip);
@@ -59,6 +68,16 @@ private:
     void invalidateItem(int index);
     void moveFocus(int direction);
     void navigateTo(int index);
+    // Rows are items_ (quick access, pins, DRIVES header) followed by the visible tree rows.
+    int rowCount() const { return static_cast<int>(items_.size() + tree_.rows().size()); }
+    bool isHeaderRow(int index) const { return index < static_cast<int>(items_.size()) && items_[index].isHeader; }
+    fc::Path pathOfRow(int index) const;
+    const Drive* driveFor(const std::wstring& root) const;
+    bool onChevron(int index, int x) const;
+    void destroyDriveIcons();
+    void focusRow(int index);
+    void toggleRow(int index);
+    void moveHorizontal(int direction);
     bool addPin(const fc::Path& path);
     void rebuildPins();
     void savePins();
@@ -71,6 +90,10 @@ private:
     HFONT uiFont_ = nullptr;
     HFONT headerFont_ = nullptr;
     std::vector<Item> items_;
+    std::vector<Drive> drives_;
+    fc::FolderTree tree_{&Sidebar::loadFolders};
+    HICON folderIcon_ = nullptr;
+    bool navFromTree_ = false; // a tree row was clicked: setCurrentPath() prefers the tree over quick access
     size_t quickCount_ = 0;
     size_t knownCount_ = 0;
     std::vector<fc::Path> pins_;

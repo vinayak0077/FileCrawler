@@ -9,14 +9,17 @@
 namespace fc::platform {
 
 struct ProjectMap {
-    std::wstring text;  // PROJECT_MAP.md, with CRLF line ends
-    Path file;
+    Path file;          // <folder name>_MAP.md
     std::wstring error; // empty on success
 };
 
 // Runs project_crawler.py (next to the exe) on folder. Blocks, so call it off the UI thread.
-ProjectMap buildProjectMap(const Path& folder);
+// The map goes into the folder if keepInFolder, otherwise into the Temp folder.
+ProjectMap buildProjectMap(const Path& folder, bool keepInFolder);
 
 bool copyToClipboard(HWND owner, const std::wstring& text);
+
+// Puts the file itself on the clipboard, as Explorer's Copy does.
+bool copyFileToClipboard(HWND owner, const Path& file);
 
 } // namespace fc::platform

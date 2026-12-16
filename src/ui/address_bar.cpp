@@ -2,6 +2,7 @@
 
 #include <commctrl.h>
 #include <windowsx.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <utility>
@@ -52,6 +53,27 @@ int textWidth(HDC dc, const std::wstring& text)
     SIZE size{};
     GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
     return static_cast<int>(size.cx);
+}
+
+constexpr wchar_t kSuggestClass[] = L"FcAddressSuggest";
+constexpr UINT_PTR kSuggestTimer = 1;
+constexpr UINT kDebounceMs = 150;
+constexpr size_t kMaxSuggest = 8;
+constexpr int kRowHeight = 26;
+
+std::wstring expandEnv(const std::wstring& text)
+{
+    if (text.find(L'%') == std::wstring::npos) {
+        return text;
+    }
+    const DWORD size = ExpandEnvironmentStringsW(text.c_str(), nullptr, 0); // includes the NUL
+    if (size == 0) {
+        return text;
+    }
+    std::wstring out(size, L'\0');
+    ExpandEnvironmentStringsW(text.c_str(), out.data(), size);
+    out.resize(size - 1);
+    return out;
 }
 
 } // namespace
@@ -108,8 +130,12 @@ void AddressBar::setPath(const Path& path)
     }
     path_ = path;
     crumbs_.clear();
-    for (auto& [label, target] : splitPath(path_)) {
-        crumbs_.push_back({std::move(label), std::move(target)});
+    if (isRecycleBin(path_)) {
+        crumbs_.push_back({L"Recycle Bin", path_});
+    } else {
+        for (auto& [label, target] : splitPath(path_)) {
+            crumbs_.push_back({std::move(label), std::move(target)});
+        }
     }
     hot_ = kNone;
     pressed_ = kIdle;
@@ -171,6 +197,7 @@ void AddressBar::leaveEdit()
 
 void AddressBar::submit()
 {
+    closeSuggest();
     const int length = GetWindowTextLengthW(edit_);
     std::wstring text(static_cast<size_t>(length), L'\0');
     GetWindowTextW(edit_, text.data(), length + 1);
@@ -180,23 +207,210 @@ void AddressBar::submit()
         leaveEdit();
         return;
     }
-    const Path path = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+    const Path path = expandEnv(text.substr(first, text.find_last_not_of(L" \t") - first + 1));
+    const auto fail = [&](const std::wstring& message) {
+        if (onError) {
+            reportingError_ = true;
+            onError(message);
+            reportingError_ = false;
+            SetFocus(edit_); // let the user fix the typo
+        }
+    };
+    if (_wcsicmp(path.c_str(), kRecycleBinPath) == 0 || _wcsicmp(path.c_str(), L"Recycle Bin") == 0) {
+        leaveEdit();
+        if (onNavigate) {
+            onNavigate(Path(kRecycleBinPath));
+        }
+        return;
+    }
+    for (const wchar_t* shell : {L"cmd", L"powershell", L"wt"}) {
+        if (_wcsicmp(path.c_str(), shell) == 0) {
+            const bool real = !path_.empty() && !isRecycleBin(path_) && !isThisPc(path_);
+            const auto result = reinterpret_cast<INT_PTR>(
+                ShellExecuteW(hwnd_, L"open", shell, nullptr, real ? path_.c_str() : nullptr, SW_SHOWNORMAL));
+            if (result <= 32) {
+                fail(std::wstring(L"Could not start ") + shell);
+                return;
+            }
+            leaveEdit();
+            return;
+        }
+    }
 
     // shortcut: checked on the UI thread; a slow network path can stall here until reads move to a worker.
     const DWORD attributes = GetFileAttributesW(path.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        if (onError) {
-            reportingError_ = true;
-            onError(L"Folder not found: " + path);
-            reportingError_ = false;
-            SetFocus(edit_); // let the user fix the typo
-        }
+        fail(L"Folder not found: " + path);
         return;
     }
     leaveEdit();
     if (onNavigate) {
         onNavigate(path);
     }
+}
+
+void AddressBar::scheduleSuggest()
+{
+    closeSuggest(); // a stale list must never be accepted
+    SetTimer(hwnd_, kSuggestTimer, kDebounceMs, nullptr); // restarts the debounce
+}
+
+void AddressBar::closeSuggest()
+{
+    KillTimer(hwnd_, kSuggestTimer);
+    if (suggest_ != nullptr) {
+        ShowWindow(suggest_, SW_HIDE);
+    }
+    items_.clear();
+    suggestSel_ = -1;
+}
+
+// Reads one directory: the typed parent, filtered by the typed prefix.
+void AddressBar::showSuggest()
+{
+    if (!editing()) {
+        return;
+    }
+    const int length = GetWindowTextLengthW(edit_);
+    std::wstring text(static_cast<size_t>(length), L'\0');
+    GetWindowTextW(edit_, text.data(), length + 1);
+    const size_t cut = text.find_last_of(L"\\/");
+    if (cut == std::wstring::npos) {
+        return;
+    }
+    suggestParent_ = text.substr(0, cut + 1);
+    const std::wstring parent = expandEnv(suggestParent_);
+    // shortcut: no suggestions on network paths (the read could block), until it runs through the job pattern.
+    if (parent.starts_with(L"\\\\") ||
+        (parent.size() >= 2 && parent[1] == L':' &&
+         GetDriveTypeW((parent.substr(0, 2) + L"\\").c_str()) == DRIVE_REMOTE)) {
+        return;
+    }
+
+    WIN32_FIND_DATAW data{};
+    const HANDLE find = FindFirstFileExW((parent + text.substr(cut + 1) + L"*").c_str(), FindExInfoBasic,
+                                         &data, FindExSearchLimitToDirectories, nullptr, 0);
+    if (find == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    do {
+        if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+            (data.dwFileAttributes & FILE_ATTRIBUTE_SYSTEM) == 0 && wcscmp(data.cFileName, L".") != 0 &&
+            wcscmp(data.cFileName, L"..") != 0) {
+            items_.emplace_back(data.cFileName);
+        }
+    } while (items_.size() < kMaxSuggest && FindNextFileW(find, &data));
+    FindClose(find);
+    if (items_.empty()) {
+        return;
+    }
+
+    if (suggest_ == nullptr) {
+        const auto instance = reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(hwnd_, GWLP_HINSTANCE));
+        WNDCLASSEXW windowClass{};
+        windowClass.cbSize = sizeof(windowClass);
+        windowClass.lpfnWndProc = &AddressBar::suggestProc;
+        windowClass.hInstance = instance;
+        windowClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        windowClass.lpszClassName = kSuggestClass;
+        RegisterClassExW(&windowClass); // fails harmlessly if it already exists
+        CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kSuggestClass, L"", WS_POPUP, 0, 0, 0, 0,
+                        GetAncestor(hwnd_, GA_ROOT), nullptr, instance, this); // suggest_ is set in WM_NCCREATE
+        if (suggest_ == nullptr) {
+            items_.clear();
+            return;
+        }
+    }
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    POINT corner{0, client.bottom};
+    ClientToScreen(hwnd_, &corner);
+    SetWindowPos(suggest_, HWND_TOP, corner.x, corner.y, client.right,
+                 static_cast<int>(items_.size()) * scale(kRowHeight) + 2, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(suggest_, nullptr, FALSE);
+}
+
+void AddressBar::moveSuggest(int delta)
+{
+    const int count = static_cast<int>(items_.size());
+    suggestSel_ = suggestSel_ < 0 ? (delta > 0 ? 0 : count - 1) : (suggestSel_ + delta + count) % count;
+    InvalidateRect(suggest_, nullptr, FALSE);
+}
+
+// Completes the edit text with the selected (else first) folder; the change then lists its subfolders.
+void AddressBar::acceptSuggest()
+{
+    const std::wstring text = suggestParent_ + items_[static_cast<size_t>(std::max(suggestSel_, 0))] + L'\\';
+    SetWindowTextW(edit_, text.c_str());
+    SendMessageW(edit_, EM_SETSEL, text.size(), text.size());
+}
+
+void AddressBar::paintSuggest()
+{
+    PAINTSTRUCT ps{};
+    const HDC dc = BeginPaint(suggest_, &ps);
+    RECT client{};
+    GetClientRect(suggest_, &client);
+    fill(dc, client, theme_.surfaceRaised);
+    SelectObject(dc, font_ != nullptr ? font_ : GetStockObject(DEFAULT_GUI_FONT));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, theme_.text);
+    const int row = scale(kRowHeight);
+    for (size_t i = 0; i < items_.size(); ++i) {
+        RECT rect{1, static_cast<LONG>(i) * row + 1, client.right - 1, static_cast<LONG>(i + 1) * row + 1};
+        if (static_cast<int>(i) == suggestSel_) {
+            fill(dc, rect, theme_.selection);
+        }
+        rect.left += scale(8);
+        DrawTextW(dc, items_[i].c_str(), -1, &rect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    }
+    SetDCBrushColor(dc, theme_.border);
+    FrameRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    EndPaint(suggest_, &ps);
+}
+
+LRESULT CALLBACK AddressBar::suggestProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+    if (message == WM_NCCREATE) {
+        auto* created = static_cast<AddressBar*>(reinterpret_cast<const CREATESTRUCTW*>(lParam)->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(created));
+        created->suggest_ = hwnd;
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    auto* self = reinterpret_cast<AddressBar*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self == nullptr) {
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+    switch (message) {
+    case WM_PAINT:
+        self->paintSuggest();
+        return 0;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE; // the edit box keeps focus, so it does not hide itself
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN: {
+        const int row = (GET_Y_LPARAM(lParam) - 1) / self->scale(kRowHeight);
+        if (row >= 0 && row < static_cast<int>(self->items_.size())) {
+            if (row != self->suggestSel_) {
+                self->suggestSel_ = row;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            if (message == WM_LBUTTONDOWN) {
+                self->acceptSuggest();
+            }
+        }
+        return 0;
+    }
+    case WM_NCDESTROY:
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        self->suggest_ = nullptr;
+        break;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
 }
 
 void AddressBar::layout()
@@ -455,6 +669,18 @@ LRESULT AddressBar::onMessage(UINT message, WPARAM wParam, LPARAM lParam)
         }
         return 0;
     }
+    case WM_COMMAND:
+        // editing() is false while beginEdit() fills the text, so opening the bar reads nothing.
+        if (HIWORD(wParam) == EN_CHANGE && reinterpret_cast<HWND>(lParam) == edit_ && editing()) {
+            scheduleSuggest();
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == kSuggestTimer) {
+            KillTimer(hwnd_, kSuggestTimer);
+            showSuggest();
+        }
+        return 0;
     case WM_MEASUREITEM: {
         auto* item = reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
         if (item->CtlType != ODT_MENU) {
@@ -500,12 +726,29 @@ LRESULT CALLBACK AddressBar::editProc(HWND hwnd, UINT message, WPARAM wParam, LP
     switch (message) {
     case WM_KEYDOWN:
         if (wParam == VK_RETURN) {
+            if (self->suggestOpen() && self->suggestSel_ >= 0) {
+                self->acceptSuggest();
+            }
             self->submit();
             return 0;
         }
         if (wParam == VK_ESCAPE) {
-            self->leaveEdit();
+            if (self->suggestOpen()) {
+                self->closeSuggest();
+            } else {
+                self->leaveEdit();
+            }
             return 0;
+        }
+        if (self->suggestOpen()) {
+            if (wParam == VK_DOWN || wParam == VK_UP) {
+                self->moveSuggest(wParam == VK_DOWN ? 1 : -1);
+                return 0;
+            }
+            if (wParam == VK_TAB) {
+                self->acceptSuggest();
+                return 0;
+            }
         }
         break;
     case WM_SYSKEYUP:
@@ -514,12 +757,13 @@ LRESULT CALLBACK AddressBar::editProc(HWND hwnd, UINT message, WPARAM wParam, LP
         }
         break;
     case WM_CHAR:
-        if (wParam == L'\r' || wParam == VK_ESCAPE) {
+        if (wParam == L'\r' || wParam == VK_ESCAPE || (wParam == L'\t' && self->suggestOpen())) {
             return 0; // no beep
         }
         break;
     case WM_KILLFOCUS: {
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+        self->closeSuggest();
         if (!self->reportingError_) {
             ShowWindow(hwnd, SW_HIDE);
             InvalidateRect(self->hwnd_, nullptr, FALSE);

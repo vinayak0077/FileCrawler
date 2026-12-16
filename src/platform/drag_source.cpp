@@ -3,6 +3,7 @@
 #include <shlobj.h>
 #include <shellapi.h>
 
+#include <cstring>
 #include <utility>
 
 namespace fc::platform {
@@ -17,20 +18,84 @@ bool isSupported(const FORMATETC* format)
            (format->tymed & TYMED_HGLOBAL) != 0 && format->dwAspect == DVASPECT_CONTENT;
 }
 
+// Copies an HGLOBAL medium, the only kind the drag helper stores. CopyStgMedium would pull in urlmon.dll.
+HRESULT copyMedium(const STGMEDIUM& from, STGMEDIUM* to)
+{
+    if (from.tymed != TYMED_HGLOBAL || from.hGlobal == nullptr) {
+        return DV_E_TYMED;
+    }
+    const SIZE_T bytes = GlobalSize(from.hGlobal);
+    HGLOBAL copy = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    if (copy == nullptr) {
+        return E_OUTOFMEMORY;
+    }
+    void* source = GlobalLock(from.hGlobal);
+    void* target = GlobalLock(copy);
+    if (source == nullptr || target == nullptr) {
+        if (source != nullptr) GlobalUnlock(from.hGlobal);
+        if (target != nullptr) GlobalUnlock(copy);
+        GlobalFree(copy);
+        return E_OUTOFMEMORY;
+    }
+    std::memcpy(target, source, bytes);
+    GlobalUnlock(from.hGlobal);
+    GlobalUnlock(copy);
+    *to = STGMEDIUM{};
+    to->tymed = TYMED_HGLOBAL;
+    to->hGlobal = copy;
+    return S_OK;
+}
+
 } // namespace
 
 DragSource::DragSource(std::vector<Path> paths) : paths_(std::move(paths)) {}
 
-DWORD DragSource::startDrag(const std::vector<Path>& paths)
+DragSource::~DragSource()
+{
+    for (Extra& extra : extras_) {
+        ReleaseStgMedium(&extra.medium);
+    }
+}
+
+const DragSource::Extra* DragSource::findExtra(const FORMATETC* format) const
+{
+    if (format == nullptr) {
+        return nullptr;
+    }
+    for (const Extra& extra : extras_) {
+        if (extra.format.cfFormat == format->cfFormat && (extra.format.tymed & format->tymed) != 0) {
+            return &extra;
+        }
+    }
+    return nullptr;
+}
+
+DWORD DragSource::startDrag(const std::vector<Path>& paths, HBITMAP image, SIZE size)
 {
     if (paths.empty()) {
+        if (image != nullptr) {
+            DeleteObject(image);
+        }
         return DROPEFFECT_NONE;
     }
     auto* source = new DragSource(paths);
+    if (image != nullptr) {
+        bool taken = false; // on success the helper owns the bitmap
+        IDragSourceHelper* helper = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&helper)))) {
+            SHDRAGIMAGE drag{size, {size.cx / 2, size.cy / 2}, image, CLR_NONE};
+            taken = SUCCEEDED(helper->InitializeFromBitmap(&drag, static_cast<IDataObject*>(source)));
+            helper->Release();
+        }
+        if (!taken) {
+            DeleteObject(image);
+        }
+    }
     DWORD effect = DROPEFFECT_NONE;
-    const HRESULT hr = SHDoDragDrop(nullptr, static_cast<IDataObject*>(source),
-                                    static_cast<IDropSource*>(source),
-                                    DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
+    // Not SHDoDragDrop: it builds its own drag image and hides ours.
+    const HRESULT hr = DoDragDrop(static_cast<IDataObject*>(source), static_cast<IDropSource*>(source),
+                                  DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK, &effect);
     source->Release();
     return hr == DRAGDROP_S_DROP ? effect : DROPEFFECT_NONE;
 }
@@ -115,6 +180,9 @@ HRESULT DragSource::GetData(FORMATETC* format, STGMEDIUM* medium)
     if (medium == nullptr) {
         return E_POINTER;
     }
+    if (const Extra* extra = findExtra(format)) {
+        return copyMedium(extra->medium, medium);
+    }
     if (!isSupported(format)) {
         return DV_E_FORMATETC;
     }
@@ -136,7 +204,7 @@ HRESULT DragSource::GetDataHere(FORMATETC*, STGMEDIUM*)
 
 HRESULT DragSource::QueryGetData(FORMATETC* format)
 {
-    return isSupported(format) ? S_OK : DV_E_FORMATETC;
+    return findExtra(format) != nullptr || isSupported(format) ? S_OK : DV_E_FORMATETC;
 }
 
 HRESULT DragSource::GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out)
@@ -147,9 +215,27 @@ HRESULT DragSource::GetCanonicalFormatEtc(FORMATETC*, FORMATETC* out)
     return E_NOTIMPL;
 }
 
-HRESULT DragSource::SetData(FORMATETC*, STGMEDIUM*, BOOL)
+HRESULT DragSource::SetData(FORMATETC* format, STGMEDIUM* medium, BOOL release)
 {
-    return E_NOTIMPL;
+    if (format == nullptr || medium == nullptr) {
+        return E_POINTER;
+    }
+    Extra extra{*format, {}};
+    extra.format.ptd = nullptr;
+    if (release) {
+        extra.medium = *medium; // we own it now
+    } else if (const HRESULT hr = copyMedium(*medium, &extra.medium); FAILED(hr)) {
+        return hr;
+    }
+    for (Extra& old : extras_) {
+        if (old.format.cfFormat == format->cfFormat) {
+            ReleaseStgMedium(&old.medium);
+            old = extra;
+            return S_OK;
+        }
+    }
+    extras_.push_back(extra);
+    return S_OK;
 }
 
 HRESULT DragSource::EnumFormatEtc(DWORD direction, IEnumFORMATETC** result)

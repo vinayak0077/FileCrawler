@@ -35,6 +35,11 @@ public:
         groupBy_ = by;
         groupDirection_ = direction;
     }
+    void setShowOptions(bool hidden, bool extensions) // marks the toggles in the View menu
+    {
+        showHidden_ = hidden;
+        showExtensions_ = extensions;
+    }
     HWND handle() const { return hwnd_; }
 
     void setCrawlerBusy(bool busy); // the logo turns teal while Project Crawler runs
@@ -51,6 +56,7 @@ public:
     std::function<void(fc::SortSpec)> onSort;
     std::function<void(int)> onView; // a ui::ViewMode value
     std::function<void(int, int)> onGroup; // a ui::GroupBy value and a SortDirection value
+    std::function<void(bool, bool)> onShowOptions; // new hidden-items and file-name-extensions state
     // The Project Crawler logo at the right end. A click is reported only once no second click follows.
     std::function<void()> onCrawlerClick;
     std::function<void()> onCrawlerDoubleClick;
@@ -71,6 +77,7 @@ private:
     void showViewMenu();
     void appendGroupMenu(HMENU menu) const;
     void applyGroup(int id);
+    void applyShow(int id);
     int trackMenu(HMENU menu, int button); // shows a popup in theme colors, returns the chosen id
     void measureMenuItem(MEASUREITEMSTRUCT& item) const;
     void drawMenuItem(const DRAWITEMSTRUCT& item) const;
@@ -96,6 +103,8 @@ private:
     int viewMode_ = 5; // Details
     int groupBy_ = 0;  // None
     int groupDirection_ = 0; // Ascending
+    bool showHidden_ = false;
+    bool showExtensions_ = true;
     std::vector<std::wstring> menuText_; // labels of the popup now open
     std::array<RECT, kButtonCount> rects_{};
     std::array<bool, kButtonCount> enabled_{true, true, true, true, true, true, true, true, true};

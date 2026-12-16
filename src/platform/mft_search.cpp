@@ -46,6 +46,11 @@ bool isUnder(const Path& path, const Path& folder)
     return true;
 }
 
+uint64_t combine(DWORD high, DWORD low)
+{
+    return (static_cast<uint64_t>(high) << 32) | static_cast<uint64_t>(low);
+}
+
 }  // namespace
 
 std::shared_ptr<const MftIndex> MftIndexSlot::get()
@@ -107,12 +112,13 @@ void MftSearch::cancel()
 
 void MftSearch::search(Path root, std::wstring query, std::function<void(const FileEntry&)> onHit)
 {
-    if (query.empty() || !onHit || cancelled_.load()) {
+    if ((query.empty() && !filter_.active()) || !onHit || cancelled_.load()) {
         return;
     }
 
     const std::shared_ptr<const MftIndex> index = slot_->get();
     if (!index || root.size() < 2 || root[1] != L':' || upper(root[0]) != index->drive()) {
+        fallback_.setFilter(filter_);
         fallback_.search(std::move(root), std::move(query), std::move(onHit));
         return;
     }
@@ -122,23 +128,52 @@ void MftSearch::search(Path root, std::wstring query, std::function<void(const F
         folder.pop_back();
     }
 
-    for (const size_t i : index->search(query, std::numeric_limits<size_t>::max())) {
-        if (cancelled_.load()) {
+    // Name and type are in the index; only size and date cost one GetFileAttributesExW, and
+    // only for records that already passed every other check.
+    const auto emit = [&](size_t i) {
+        const MftRecord& record = index->at(i);
+        const bool isDir = index->isDirectory(i);
+        if (!filter_.acceptsName(record.name, isDir)) {
             return;
         }
         Path path = index->fullPath(i);
         if (!isUnder(path, folder)) {
-            continue;
+            return;
         }
-        const MftRecord& record = index->at(i);
         FileEntry entry;
         entry.name = record.name;
-        entry.path = std::move(path);
-        entry.size = 0;
-        entry.modified = 0;
         entry.attributes = record.attributes;
-        entry.isDirectory = index->isDirectory(i);
+        entry.isDirectory = isDir;
+        if (filter_.needsStat()) {
+            WIN32_FILE_ATTRIBUTE_DATA data{};
+            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+                return;
+            }
+            entry.size = isDir ? 0 : combine(data.nFileSizeHigh, data.nFileSizeLow);
+            entry.modified = combine(data.ftLastWriteTime.dwHighDateTime,
+                                     data.ftLastWriteTime.dwLowDateTime);
+            if (!filter_.acceptsStat(entry.size, entry.modified, isDir)) {
+                return;
+            }
+        }
+        entry.path = std::move(path);
         onHit(entry);
+    };
+
+    if (query.empty()) { // filter only: visit every record, no hit list in memory
+        for (size_t i = 0; i < index->size(); ++i) {
+            if (cancelled_.load()) {
+                return;
+            }
+            emit(i);
+        }
+        return;
+    }
+    for (const size_t i : index->search(query, std::numeric_limits<size_t>::max())) {
+        if (cancelled_.load()) {
+            return;
+        }
+        emit(i);
     }
 }
 

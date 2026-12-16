@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <ole2.h>
+#include <shobjidl.h>
 
 #include <atomic>
 #include <functional>
@@ -42,13 +43,19 @@ public:
 
 private:
     DropTarget() = default;
-    ~DropTarget() = default;
+    ~DropTarget()
+    {
+        if (helper_ != nullptr) {
+            helper_->Release();
+        }
+    }
 
     bool readPaths(IDataObject* data);
     DWORD chooseEffect(DWORD keyState, DWORD allowed) const;
     void update(DWORD keyState, POINTL point, DWORD* effect);
 
     HWND hwnd_ = nullptr;
+    IDropTargetHelper* helper_ = nullptr; // draws the drag image of the source over this window
     bool hasFiles_ = false;
     DWORD defaultEffect_ = DROPEFFECT_COPY;
     std::vector<Path> paths_;

@@ -41,7 +41,7 @@ void WalkSearch::cancel() {
 
 void WalkSearch::search(Path root, std::wstring query,
                         std::function<void(const FileEntry&)> onHit) {
-    if (query.empty() || root.empty() || !onHit) {
+    if ((query.empty() && !filter_.active()) || root.empty() || !onHit) {
         return;
     }
     toLower(query);
@@ -78,18 +78,27 @@ void WalkSearch::search(Path root, std::wstring query,
             const bool isDir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             Path fullPath = joinPath(dir, data.cFileName);
 
-            lowered = data.cFileName;
-            toLower(lowered);
-            if (lowered.find(query) != std::wstring::npos) {
-                FileEntry entry;
-                entry.name = data.cFileName;
-                entry.path = fullPath;
-                entry.size = isDir ? 0 : combine(data.nFileSizeHigh, data.nFileSizeLow);
-                entry.modified = combine(data.ftLastWriteTime.dwHighDateTime,
-                                         data.ftLastWriteTime.dwLowDateTime);
-                entry.attributes = data.dwFileAttributes;
-                entry.isDirectory = isDir;
-                onHit(entry);
+            bool nameMatches = true;
+            if (!query.empty()) {
+                lowered = data.cFileName;
+                toLower(lowered);
+                nameMatches = lowered.find(query) != std::wstring::npos;
+            }
+            if (nameMatches && filter_.acceptsName(data.cFileName, isDir)) {
+                const uint64_t size = isDir ? 0 : combine(data.nFileSizeHigh, data.nFileSizeLow);
+                const uint64_t modified = combine(data.ftLastWriteTime.dwHighDateTime,
+                                                  data.ftLastWriteTime.dwLowDateTime);
+                // The find data already holds size and date, so no extra I/O.
+                if (filter_.acceptsStat(size, modified, isDir)) {
+                    FileEntry entry;
+                    entry.name = data.cFileName;
+                    entry.path = fullPath;
+                    entry.size = size;
+                    entry.modified = modified;
+                    entry.attributes = data.dwFileAttributes;
+                    entry.isDirectory = isDir;
+                    onHit(entry);
+                }
             }
             if (isDir) {
                 pending.push_back(std::move(fullPath));

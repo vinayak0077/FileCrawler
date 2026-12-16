@@ -41,6 +41,7 @@ class TabSet {
 public:
     Tab& add(Path path);              // appends, visits path, makes the new tab active
     void close(size_t index);         // ignored if out of range or only one tab remains
+    void move(size_t from, size_t to);  // ignored if out of range; the active tab follows its tab
     Tab& active();                    // precondition: count() > 0
     const Tab& active() const;
     Tab& at(size_t index);            // precondition: index < count()

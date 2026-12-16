@@ -56,6 +56,14 @@ private:
     int hitTest(POINT point) const;
     void setHot(int hot);
     void showOverflowMenu();
+    static LRESULT CALLBACK suggestProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void scheduleSuggest();
+    void showSuggest();
+    void closeSuggest();
+    void moveSuggest(int delta);
+    void acceptSuggest();
+    void paintSuggest();
+    bool suggestOpen() const { return !items_.empty(); }
 
     HWND hwnd_ = nullptr;
     HWND edit_ = nullptr;
@@ -71,6 +79,10 @@ private:
     int hot_ = kNone;
     int pressed_ = kIdle;
     bool reportingError_ = false; // keeps the edit box open behind the message box
+    HWND suggest_ = nullptr; // popup list, created on first use; never takes focus
+    std::vector<std::wstring> items_; // non-empty only while the list is shown
+    std::wstring suggestParent_;      // the typed parent, unexpanded, kept for completion
+    int suggestSel_ = -1;
 };
 
 } // namespace fc::ui

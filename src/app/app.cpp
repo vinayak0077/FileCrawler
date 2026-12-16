@@ -22,7 +22,10 @@
 #include <wrl/wrappers/corewrappers.h>
 
 #include "platform/directory_reader.hpp"
+#include "platform/this_pc_reader.hpp"
+#include "platform/clipboard_files.hpp"
 #include "platform/file_ops.hpp"
+#include "core/log.hpp"
 #include "core/mft_index.hpp"
 #include "core/settings.hpp"
 #include "platform/messages.hpp"
@@ -38,11 +41,21 @@
 
 namespace fc::app {
 
+    // True when a standard edit box has focus (address bar, search box, in-place rename).
+// There, Ctrl+Z must undo typing, not file operations.
+bool textEditHasFocus()
+{
+    wchar_t cls[16]{};
+    GetClassNameW(GetFocus(), cls, 16); // GetFocus() == nullptr just leaves cls empty
+    return _wcsicmp(cls, L"Edit") == 0;
+}
+
 namespace {
 
 constexpr size_t kSearchBatchSize = 200;
 constexpr UINT kLoadingDelayMs = 200;
 constexpr UINT_PTR kBusyCursorId = 0xB05;
+constexpr UINT_PTR kWatchSubclassId = 0xFC57;
 
 using ListingResult = decltype(platform::DirectoryReader::read(std::declval<const Path&>()));
 
@@ -69,6 +82,14 @@ void refreshCursor()
 // "<folder> - FileCrawler", so the title follows a click before the read finishes.
 void setWindowTitle(HWND window, const Path& path)
 {
+    if (isRecycleBin(path)) {
+        SetWindowTextW(window, L"Recycle Bin - FileCrawler");
+        return;
+    }
+    if (isThisPc(path)) {
+        SetWindowTextW(window, L"This PC - FileCrawler");
+        return;
+    }
     std::wstring name = path;
     const size_t end = path.find_last_not_of(L"\\/");
     if (end != Path::npos) {
@@ -265,6 +286,18 @@ void restoreView(ui::FileList& list, Tab& tab)
     list.restoreView(view.topIndex, view.selectedName);
 }
 
+// True while the tab shows the Recycle Bin, whose rows are not real files.
+bool inBin(const Tab& tab)
+{
+    return isRecycleBin(tab.listing.folder);
+}
+
+// True while the tab shows the This PC drive list.
+bool inThisPc(const Tab& tab)
+{
+    return isThisPc(tab.listing.folder);
+}
+
 // Empty if the setting or the file is missing.
 std::wstring loadSetting(const wchar_t* key)
 {
@@ -294,6 +327,74 @@ Result<void> saveSetting(const wchar_t* key, const std::wstring& value)
     return settings.save(file);
 }
 
+constexpr size_t kMaxHistory = 10;
+constexpr size_t kMaxQueryLength = 100;
+
+// "a|b|c", newest first, no duplicates (case-insensitive), at most kMaxHistory entries.
+std::wstring pushHistory(const std::wstring& joined, std::wstring query)
+{
+    for (wchar_t& c : query) {
+        if (c == L'|') {
+            c = L' ';
+        }
+    }
+    query = query.substr(0, kMaxQueryLength);
+    std::wstring result = query;
+    size_t count = 1;
+    size_t pos = 0;
+    while (pos <= joined.size() && count < kMaxHistory) {
+        size_t end = joined.find(L'|', pos);
+        if (end == std::wstring::npos) {
+            end = joined.size();
+        }
+        const std::wstring item = joined.substr(pos, end - pos);
+        if (!item.empty() && _wcsicmp(item.c_str(), query.c_str()) != 0) {
+            result += L'|' + item;
+            ++count;
+        }
+        pos = end + 1;
+    }
+    return result;
+}
+
+std::wstring sortText(const SortSpec& spec)
+{
+    return std::to_wstring(static_cast<int>(spec.column)) + L"," +
+           std::to_wstring(static_cast<int>(spec.direction)) + L"," + (spec.foldersFirst ? L"1" : L"0");
+}
+
+SortSpec parseSort(const std::wstring& text, const SortSpec& fallback)
+{
+    int column = 0;
+    int direction = 0;
+    int folders = 0;
+    if (swscanf_s(text.c_str(), L"%d,%d,%d", &column, &direction, &folders) != 3 || column < 0 ||
+        column > 3 || direction < 0 || direction > 1) {
+        return fallback;
+    }
+    return SortSpec{static_cast<SortColumn>(column), static_cast<SortDirection>(direction), folders != 0};
+}
+
+// Sort and view remembered from the last run; anything missing or invalid keeps the tab's defaults.
+void loadViewSettings(Tab& tab)
+{
+    const Path folder = settingsFolder();
+    if (folder.empty()) {
+        return;
+    }
+    auto loaded = Settings::load(folder + L"\\settings.ini");
+    if (!loaded.ok()) {
+        return;
+    }
+    const Settings& settings = loaded.value();
+    tab.sort = parseSort(settings.get(L"sort"), tab.sort);
+    tab.downloadsSort = parseSort(settings.get(L"downloadsSort"), tab.downloadsSort);
+    const std::wstring view = settings.get(L"view");
+    if (view.size() == 1 && view[0] >= L'0' && view[0] <= L'5') {
+        tab.viewMode = view[0] - L'0';
+    }
+}
+
 // True if tar.exe can receive this text without losing characters.
 bool fitsAnsi(const std::wstring& text)
 {
@@ -310,6 +411,7 @@ struct ZipJob {
     HANDLE process;
     Path zip;
     std::function<void(DWORD)> done;
+    bool dir = false; // zip names a folder to remove on failure, not a file
 };
 
 // Polls tar.exe from the UI thread; runs only while a job is active.
@@ -323,8 +425,12 @@ void CALLBACK zipTimer(HWND window, UINT, UINT_PTR id, DWORD)
     DWORD exitCode = 1;
     GetExitCodeProcess(job->process, &exitCode);
     CloseHandle(job->process);
-    if (exitCode != 0) {
-        DeleteFileW(job->zip.c_str()); // our own partial file
+    if (exitCode != 0 && !job->zip.empty()) {
+        if (job->dir) {
+            RemoveDirectoryW(job->zip.c_str()); // our own folder; kept if tar left files in it
+        } else {
+            DeleteFileW(job->zip.c_str()); // our own partial file
+        }
     }
     const auto done = std::move(job->done);
     delete job;
@@ -400,6 +506,79 @@ Result<void> startZip(HWND window, const std::vector<Path>& items, const Path& c
         WaitForSingleObject(job->process, INFINITE);
         CloseHandle(job->process);
         DeleteFileW(zip.c_str());
+        delete job;
+        return Fail(ErrorCode::IoError, L"Cannot watch tar.exe.", error);
+    }
+    return Ok();
+}
+
+bool isZipFile(const Path& path)
+{
+    return path.size() > 4 && _wcsicmp(path.c_str() + path.size() - 4, L".zip") == 0;
+}
+
+std::wstring zipStem(const Path& path)
+{
+    const std::wstring name = path.substr(path.find_last_of(L"\\/") + 1);
+    return name.substr(0, name.size() - 4);
+}
+
+// intoFolder: extract to a new "<name>" folder ("<name> (2)", ... if taken); else next to the ZIP.
+// -k means tar never overwrites an existing file. done gets the new folder (empty if not made).
+Result<void> startUnzip(HWND window, const Path& zip, bool intoFolder,
+                        std::function<void(DWORD, const Path&)> done)
+{
+    if (!fitsAnsi(zip)) {
+        return Fail(ErrorCode::IoError,
+                    L"Windows tar.exe cannot read some characters in this path.", 0);
+    }
+    Path folder = zip.substr(0, zip.find_last_of(L"\\/") + 1);
+    Path created;
+    if (intoFolder) {
+        const std::wstring stem = zipStem(zip);
+        for (int n = 1;; ++n) {
+            Path dir = folder + stem;
+            if (n > 1) {
+                dir += L" (" + std::to_wstring(n) + L")";
+            }
+            if (CreateDirectoryW(dir.c_str(), nullptr)) {
+                created = dir;
+                break;
+            }
+            const DWORD error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS) {
+                return Fail(ErrorCode::IoError, L"Cannot create the folder.", error);
+            }
+        }
+        folder = created;
+    }
+
+    const Path tar = systemFile(L"tar.exe");
+    std::wstring command = quoteArg(tar) + L" -x -k -f " + quoteArg(zip);
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(tar.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, folder.c_str(), &startup, &process)) {
+        const DWORD error = GetLastError();
+        if (!created.empty()) {
+            RemoveDirectoryW(created.c_str());
+        }
+        return Fail(ErrorCode::IoError, L"Cannot start tar.exe.", error);
+    }
+    CloseHandle(process.hThread);
+
+    auto* job = new ZipJob{process.hProcess, created,
+                           [done = std::move(done), created](DWORD code) { done(code, created); },
+                           !created.empty()};
+    if (!SetTimer(window, reinterpret_cast<UINT_PTR>(job), 200, &zipTimer)) {
+        const DWORD error = GetLastError();
+        TerminateProcess(job->process, 1);
+        WaitForSingleObject(job->process, INFINITE);
+        CloseHandle(job->process);
+        if (!created.empty()) {
+            RemoveDirectoryW(created.c_str());
+        }
         delete job;
         return Fail(ErrorCode::IoError, L"Cannot watch tar.exe.", error);
     }
@@ -694,6 +873,8 @@ Result<void> showShellMenu(ui::MainWindow& window, const std::vector<Path>& path
 
 App::~App()
 {
+    watcher_.stop();
+    RemoveWindowSubclass(window_.handle(), &App::windowProc, kWatchSubclassId);
     stopSearchWorker();
     if (indexWorker_.joinable()) {
         indexWorker_.join();
@@ -717,6 +898,8 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
     if (auto created = window_.create(instance); !created.ok()) {
         return created.error();
     }
+    SetWindowSubclass(window_.handle(), &App::windowProc, kWatchSubclassId,
+                      reinterpret_cast<DWORD_PTR>(this));
     if (auto created = progress_.create(window_.handle(), instance); !created.ok()) {
         return created.error();
     }
@@ -786,12 +969,44 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
     window_.fileList().onUp = [this] { goUp(); };
     window_.fileList().onBack = [this] { goBack(); };
     window_.fileList().onForward = [this] { goForward(); };
-    window_.fileList().onOpenInNewTab = [this](const FileEntry& entry) { newTab(entry.path); };
+    window_.fileList().onOpenInNewTab = [this](const FileEntry& entry) {
+        if (!inBin(tabs_.active())) {
+            newTab(entry.path);
+        }
+    };
     window_.fileList().onContextMenu = [this](POINT at, const FileEntry* entry) { showContextMenu(at, entry); };
+    window_.fileList().onRename = [this](const Path& path, const std::wstring& name) { commitRename(path, name); };
+    window_.fileList().onRenameEnded = [this] { // NEW
+        // After a commit, running_ is set and finishOperation() refreshes.
+        if (std::exchange(renameDirty_, false) && !running_) {
+            refreshFolder();
+        }
+    };
     window_.addressBar().onNavigate = [this](Path path) { navigateTo(std::move(path)); };
     window_.addressBar().onError = [this](std::wstring message) { showError(message); };
     window_.tabStrip().onSelect = [this](size_t index) { selectTab(index); };
     window_.tabStrip().onClose = [this](size_t index) { closeTab(index); };
+    window_.tabStrip().onMove = [this](size_t from, size_t to) {
+        tabs_.move(from, to);
+        refreshTabStrip();
+    };
+    window_.tabStrip().onTearOff = [this](size_t index) {
+        if (tabs_.count() <= 1 || index >= tabs_.count()) {
+            return;
+        }
+        const Path path = tabs_.at(index).currentPath();
+        if (isRecycleBin(path) || isThisPc(path)) {  // startFolder() would turn these into C:\ in the new window
+            return;
+        }
+        std::vector<wchar_t> self(32768);
+        const DWORD length = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+        if (length == 0 || length >= self.size() ||
+            !launch(window_.handle(), Path(self.data(), length), quoteArg(path))) {
+            showError(L"Cannot open a new window.", GetLastError());
+            return;
+        }
+        closeTab(index);  // only after the new window started
+    };
     window_.tabStrip().onNew = [this] { newTab(tabs_.active().currentPath()); };
     window_.fileList().onDropFiles = [this](std::vector<Path> paths, DWORD effect,
                                             const Path& destination) {
@@ -815,6 +1030,7 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
     window_.commandBar().onView = [this](int mode) {
         tabs_.active().viewMode = mode;
         window_.fileList().setViewMode(static_cast<ui::ViewMode>(mode));
+        static_cast<void>(saveSetting(L"view", std::to_wstring(mode))); // best effort
         updateCommandState();
         SetFocus(window_.fileList().handle());
     };
@@ -822,6 +1038,27 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         window_.fileList().setGroup(static_cast<ui::GroupBy>(by), static_cast<SortDirection>(direction));
         updateCommandState();
         SetFocus(window_.fileList().handle());
+    };
+    window_.commandBar().onShowOptions = [this](bool hidden, bool extensions) {
+        ui::FileList& list = window_.fileList();
+        list.setShowHidden(hidden);
+        list.setShowExtensions(extensions);
+        window_.commandBar().setShowOptions(hidden, extensions);
+        for (const auto& [key, on] : {std::pair{L"showHidden", hidden}, std::pair{L"showExtensions", extensions}}) {
+            if (auto saved = saveSetting(key, on ? L"1" : L"0"); !saved.ok()) {
+                showError(saved.error().message, saved.error().win32);
+                break;
+            }
+        }
+        if (searchActive_) {
+            list.setListing(searchResults_);
+        } else if (!navigating_) { // a pending navigation applies the new setting when it lands
+            Tab& tab = tabs_.active();
+            saveView(tab, list);
+            showListing(tab);
+        }
+        updateCommandState();
+        SetFocus(list.handle());
     };
     window_.commandBar().onCrawlerClick = [this] { mapProject(); };
     window_.commandBar().onCrawlerDoubleClick = [this] {
@@ -840,7 +1077,9 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         case Command::Delete: id = ui::kCommandDelete; break;
         }
         window_.onCommand(id); // same path as the keyboard accelerators
-        SetFocus(window_.fileList().handle());
+        if (command != Command::Rename) { // rename puts focus in its edit box; stealing it would commit at once
+            SetFocus(window_.fileList().handle());
+        }
     };
     window_.tabStrip().onDropOnTab = [this](size_t index, std::vector<Path> paths, DWORD effect) {
         if (index < tabs_.count()) {
@@ -881,6 +1120,19 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         }
     };
 
+    window_.setCrawlerKeepsFile(loadSetting(L"crawlerKeepsFile") == L"1");
+    window_.onCrawlerKeepsFileChanged = [this](bool keep) {
+        if (auto saved = saveSetting(L"crawlerKeepsFile", keep ? L"1" : L"0"); !saved.ok()) {
+            showError(saved.error().message, saved.error().win32);
+        }
+    };
+
+    const bool showHidden = loadSetting(L"showHidden") == L"1"; // default: off
+    const bool showExtensions = loadSetting(L"showExtensions") != L"0"; // default: on
+    window_.fileList().setShowHidden(showHidden);
+    window_.fileList().setShowExtensions(showExtensions);
+    window_.commandBar().setShowOptions(showHidden, showExtensions);
+
     window_.show(showCommand);
     newTab(startFolder(folder));
     return Ok();
@@ -890,9 +1142,41 @@ int App::run()
 {
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (TranslateAcceleratorW(window_.handle(), accelerators_, &message)) {
-            continue;
+    // Shift+Delete deletes permanently; the Delete accelerator below does not match with Shift held.
+    if (message.message == WM_KEYDOWN && message.wParam == VK_DELETE &&
+        (message.lParam & (1 << 30)) == 0 && GetKeyState(VK_SHIFT) < 0 &&
+        GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+        GetFocus() == window_.fileList().handle()) {
+        permanentDelete();
+        continue;
+    }
+    // F5 refreshes the folder.
+    if (message.message == WM_KEYDOWN && message.wParam == VK_F5 &&
+        GetFocus() == window_.fileList().handle()) {
+        if (!searchActive_) {
+            refreshFolder();
         }
+        continue;
+    }
+    // Ctrl+Z outside the file list (the list uses fileAccelerators_ below).
+    if (message.message == WM_KEYDOWN && message.wParam == 'Z' &&
+        GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_SHIFT) >= 0 && GetKeyState(VK_MENU) >= 0 &&
+        GetFocus() != window_.fileList().handle() && !textEditHasFocus()) {
+        undoLast();
+        continue;
+    }
+    // Ctrl+Y or Ctrl+Shift+Z redoes; edit boxes keep their own redo.
+    if (message.message == WM_KEYDOWN && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0 &&
+        ((message.wParam == 'Y' && GetKeyState(VK_SHIFT) >= 0) ||
+         (message.wParam == 'Z' && GetKeyState(VK_SHIFT) < 0)) &&
+        !textEditHasFocus()) {
+        redoLast();
+        continue;
+    }
+    if (TranslateAcceleratorW(window_.handle(), accelerators_, &message)) {
+        continue;
+    }
+    
         // Clipboard and delete keys must not steal Ctrl+C, Ctrl+V or Delete from the address bar.
         if (GetFocus() == window_.fileList().handle() &&
             TranslateAcceleratorW(window_.handle(), fileAccelerators_, &message)) {
@@ -1015,7 +1299,7 @@ void App::loadFolder(const Path& path, std::function<void()> onLoaded,
 
     // Detached so a slow drive never blocks the UI; a stale result is dropped in finishLoad.
     std::thread([path, id, hwnd = window_.handle()] {
-        auto* result = new std::pair<Path, ListingResult>(path, platform::DirectoryReader::read(path));
+        auto* result = new std::pair<Path, ListingResult>(path, isThisPc(path) ? platform::readThisPc() : platform::DirectoryReader::read(path));
         if (!PostMessageW(hwnd, WM_FC_JOB_DONE, static_cast<WPARAM>(id),
                           reinterpret_cast<LPARAM>(result))) {
             delete result;
@@ -1096,12 +1380,113 @@ void App::showListing(Tab& tab)
     window_.fileList().setViewMode(static_cast<ui::ViewMode>(tab.viewMode));
     window_.fileList().setListing(tab.listing);
     restoreView(window_.fileList(), tab); // scroll before painting, so no jump is visible
+    if (!selectAfterLoad_.empty()) {
+        const size_t cut = selectAfterLoad_.find_last_of(L"\\/");
+        if (_wcsicmp(withoutTrailingSeparators(selectAfterLoad_.substr(0, cut)).c_str(),
+                     withoutTrailingSeparators(tab.listing.folder).c_str()) == 0) {
+            window_.fileList().restoreView(window_.fileList().topIndex(),
+                                           selectAfterLoad_.substr(cut + 1));
+            selectAfterLoad_.clear();
+        }
+    }
     SendMessageW(list, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(list, nullptr, FALSE);
+    watchActiveFolder(); // every swap of the shown folder passes here: load, tab switch, end of search
 }
 
-void App::refreshFolder()
+void App::watchActiveFolder()
 {
+    const Path& folder = tabs_.active().listing.folder;
+    if (searchActive_ || folder.empty() || isRecycleBin(folder) || isThisPc(folder)) { // the bin has no folder to watch
+        unwatchFolder();
+        return;
+    }
+    if (folder == watchedPath_) {
+        return; // a plain refresh keeps its target
+    }
+    watchedPath_ = folder;
+    watcher_.watch(folder, window_.handle(), WM_FC_FOLDER_CHANGED, ++watchId_);
+}
+
+void App::unwatchFolder()
+{
+    watcher_.unwatch();
+    watchedPath_.clear();
+    ++watchId_; // messages already queued are now stale
+}
+
+void App::folderChanged(size_t id, bool gone)
+{
+    if (id != watchId_ || searchActive_) {
+        return;
+    }
+    if (IsIconic(window_.handle())) {
+        // No background refresh: remember it, stop watching, refresh once on restore.
+        if (gone) {
+            stale_ = Stale::Gone;
+        } else if (stale_ == Stale::None) {
+            stale_ = Stale::Changed;
+        }
+        unwatchFolder();
+        return;
+    }
+    if (!gone) {
+        if (!running_) { // our own operation refreshes when it finishes
+            refreshFolder(); // saveView/restoreView in finishLoad keep selection and scroll
+        }
+        return;
+    }
+    handleFolderGone();
+}
+
+void App::handleFolderGone()
+{
+    const Path folder = tabs_.active().listing.folder;
+    unwatchFolder();
+    if (navigating_) {
+        return; // the pending navigation starts a new watch
+    }
+    if (auto parent = Navigator::parent(folder)) {
+        navigateTo(*parent);
+    } else {
+        refreshFolder(); // no parent: shows the load error
+    }
+}
+
+void App::resumeAfterMinimize()
+{
+    const Stale stale = std::exchange(stale_, Stale::None);
+    if (stale == Stale::None || searchActive_) {
+        return;
+    }
+    if (stale == Stale::Gone) {
+        handleFolderGone();
+    } else {
+        refreshFolder(); // finishLoad -> showListing starts the watch again
+    }
+}
+
+LRESULT CALLBACK App::windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR,
+                                 DWORD_PTR data)
+{
+    App* app = reinterpret_cast<App*>(data);
+    if (message == WM_FC_FOLDER_CHANGED) {
+        app->folderChanged(static_cast<size_t>(wParam), lParam != 0);
+        return 0;
+    }
+    const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
+    if (message == WM_SIZE && wParam != SIZE_MINIMIZED) {
+        app->resumeAfterMinimize(); // cheap no-op unless something changed while minimized
+    }
+    return result;
+}
+
+void App::refreshFolder() // CHANGED
+{
+    if (window_.fileList().isRenaming()) {
+        renameDirty_ = true; // refreshed once when the edit ends
+        return;
+    }
     if (!navigating_) { // a pending navigation wins over a refresh
         loadFolder(tabs_.active().currentPath());
     }
@@ -1146,6 +1531,9 @@ void App::goForward()
 void App::goUp()
 {
     const Path child = tabs_.active().currentPath();
+    if (isRecycleBin(child) || isThisPc(child)) {
+        return;
+    }
     if (auto parent = Navigator::parent(child)) {
         navigateTo(*parent);
         // Set after navigateTo cleared it; the load finishes later.
@@ -1157,6 +1545,9 @@ void App::goUp()
 
 void App::openEntry(const FileEntry& entry)
 {
+    if (inBin(tabs_.active())) {
+        return;
+    }
     if (entry.isDirectory) {
         navigateTo(entry.path);
         return;
@@ -1178,6 +1569,13 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     if (window_.settingsVisible()) {
         return;
     }
+    if (inThisPc(tabs_.active())) {
+        return;
+    }
+    if (inBin(tabs_.active())) {
+        showBinMenu(screen, entry);
+        return;
+    }
     // Copied, because the listing can change while the menu is open.
     const std::optional<FileEntry> target = entry ? std::optional<FileEntry>(*entry) : std::nullopt;
     const std::vector<Path> before = window_.fileList().selectedPaths();
@@ -1186,7 +1584,7 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
 
     enum : int { kOpen = 1, kOpenTab, kCut, kCopy, kPaste, kRename, kDelete, kNewFolder, kProperties,
                  kCopyPath, kOpenWith, kNotepad, kTerminal, kCode, kNewWindow, kPin, kZip,
-                 kShare, kMoreOptions, kUndo };
+                 kShare, kMoreOptions, kUndo, kExtractHere, kExtractTo, kNewText, kNewFile };
     HMENU menu = CreatePopupMenu();
     if (!menu) {
         return;
@@ -1218,16 +1616,26 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
             add(kPin, L"Pin to Quick access");
         }
         add(kZip, L"Compress to ZIP");
+        if (single && isZipFile(target->path)) {
+            add(kExtractHere, L"Extract here");
+            add(kExtractTo, (L"Extract to " + zipStem(target->path) + L"\\").c_str());
+        }
         add(kShare, L"Share", !target->isDirectory);
         add(kProperties, L"Properties\tAlt+Enter");
         add(kMoreOptions, L"Show more options");
     } else {
-        add(kPaste, L"Paste\tCtrl+V", !clipboard_.empty() && !navigating_);
-        add(kNewFolder, L"New folder\tCtrl+Shift+N");
+        add(kPaste, L"Paste\tCtrl+V", !navigating_);
+        if (HMENU created = CreatePopupMenu()) {
+            AppendMenuW(created, MF_STRING, kNewFolder, L"Folder\tCtrl+Shift+N");
+            AppendMenuW(created, MF_STRING, kNewText, L"Text Document");
+            AppendMenuW(created, MF_STRING, kNewFile, L"File...");
+            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(created), L"New"); // freed with menu
+        }
         if (!undo_.empty()) {
             add(kUndo,
                 undoKind_ == FileOpKind::Delete   ? L"Undo Delete\tCtrl+Z"
                 : undoKind_ == FileOpKind::Rename ? L"Undo Rename\tCtrl+Z"
+                : undoKind_ == FileOpKind::NewFile ? L"Undo New file\tCtrl+Z"
                                                   : L"Undo Move\tCtrl+Z",
                 !running_ && !navigating_);
         }
@@ -1259,6 +1667,8 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     case kRename: renameSelection(); break;
     case kDelete: deleteSelection(); break;
     case kNewFolder: newFolder(); break;
+    case kNewText: newFile(false); break;
+    case kNewFile: newFile(true); break;
     case kUndo: undoLast(); break;
     case kNotepad: start(systemFile(L"notepad.exe"), quoteArg(path)); break;
     case kCode: start(code, quoteArg(path)); break;
@@ -1314,6 +1724,29 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
         }
         break;
     }
+    case kExtractHere:
+    case kExtractTo: {
+        const Path folder = withoutTrailingSeparators(path.substr(0, path.find_last_of(L"\\/") + 1));
+        const auto done = [this, folder](DWORD exitCode, const Path& extracted) {
+            if (exitCode == 0) {
+                selectAfterLoad_ = extracted; // empty for Extract here
+            }
+            if (!searchActive_ &&
+                _wcsicmp(withoutTrailingSeparators(tabs_.active().currentPath()).c_str(),
+                         folder.c_str()) == 0) {
+                refreshFolder();
+            }
+            if (exitCode != 0) {
+                showError(L"Extract failed (tar exit code " + std::to_wstring(exitCode) +
+                          L"). The ZIP may be damaged or encrypted, a file may already exist, or "
+                          L"the folder is not writable.");
+            }
+        };
+        if (auto started = startUnzip(window_.handle(), path, id == kExtractTo, done); !started.ok()) {
+            showError(started.error().message, started.error().win32);
+        }
+        break;
+    }
     case kShare:
         if (auto shared = shareItems(window_.handle(), before); !shared.ok()) {
             showError(shared.error().message, shared.error().win32);
@@ -1331,6 +1764,63 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     }
 }
 
+void App::showBinMenu(POINT screen, const FileEntry* entry)
+{
+    enum : int { kRestore = 1, kPurge, kRestoreAll, kEmpty };
+    const std::vector<Path> before = window_.fileList().selectedPaths();
+    HMENU menu = CreatePopupMenu();
+    if (!menu) {
+        return;
+    }
+    const UINT busy = running_ || navigating_ ? static_cast<UINT>(MF_GRAYED) : 0u;
+    const auto add = [menu, busy](int id, const wchar_t* text, bool enabled = true) {
+        AppendMenuW(menu, MF_STRING | (enabled ? busy : static_cast<UINT>(MF_GRAYED)), id, text);
+    };
+    if (entry) {
+        add(kRestore, L"Restore");
+        add(kPurge, L"Delete permanently\tDel");
+    } else {
+        const bool any = !tabs_.active().listing.entries.empty();
+        add(kRestoreAll, L"Restore all items", any);
+        add(kEmpty, L"Empty Recycle Bin", any);
+    }
+    const int id = window_.commandBar().showMenu(menu, screen);
+    // Never act on different items than the ones the menu was opened for.
+    if (id == 0 || window_.fileList().selectedPaths() != before) {
+        return;
+    }
+    switch (id) {
+    case kRestore: binCommand(FileOpKind::Restore, false); break;
+    case kPurge: binCommand(FileOpKind::Purge, false); break;
+    case kRestoreAll: binCommand(FileOpKind::Restore, true); break;
+    case kEmpty: binCommand(FileOpKind::Purge, true); break;
+    }
+}
+
+void App::binCommand(FileOpKind kind, bool all)
+{
+    if (running_ || navigating_) {
+        return;
+    }
+    FileOp op;
+    op.kind = kind;
+    if (!all) {
+        op.sources = window_.fileList().selectedPaths();
+        if (op.sources.empty()) {
+            return;
+        }
+    }
+    if (kind == FileOpKind::Purge) {
+        const std::wstring what = all ? std::wstring(L"all items in the Recycle Bin")
+                                      : std::to_wstring(op.sources.size()) + L" selected item(s)";
+        if (MessageBoxW(window_.handle(), (L"Permanently delete " + what + L"?\nThis cannot be undone.").c_str(),
+                        L"FileCrawler", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+            return;
+        }
+    }
+    runOperation(std::move(op), kind == FileOpKind::Restore ? L"Restoring..." : L"Deleting...");
+}
+
 void App::showError(const std::wstring& message, unsigned long win32)
 {
     std::wstring text = message;
@@ -1344,7 +1834,8 @@ void App::updateNavigationState()
 {
     const Navigator& navigator = tabs_.active().navigator;
     window_.setNavigationState(navigator.canBack(), navigator.canForward(),
-                               Navigator::parent(navigator.current()).has_value());
+                               !isRecycleBin(navigator.current()) && !isThisPc(navigator.current()) &&
+                                   Navigator::parent(navigator.current()).has_value());
     updateCommandState();
 }
 
@@ -1353,14 +1844,16 @@ void App::updateCommandState()
     using Command = ui::CommandBar::Command;
     ui::CommandBar& bar = window_.commandBar();
     const bool settings = window_.settingsVisible(); // no file commands on a hidden list
+    const bool pc = !settings && inThisPc(tabs_.active());
+    const bool bin = !settings && (inBin(tabs_.active()) || pc); // only Delete (= delete permanently) applies
     const int selected = settings ? 0 : window_.fileList().selectedCount();
-    bar.setEnabled(Command::NewFolder, !settings);
-    bar.setEnabled(Command::Cut, selected > 0);
-    bar.setEnabled(Command::Copy, selected > 0);
-    bar.setEnabled(Command::Delete, selected > 0);
-    bar.setEnabled(Command::Rename, selected == 1);
+    bar.setEnabled(Command::NewFolder, !settings && !bin);
+    bar.setEnabled(Command::Cut, selected > 0 && !bin);
+    bar.setEnabled(Command::Copy, selected > 0 && !bin);
+    bar.setEnabled(Command::Delete, selected > 0 && !pc);
+    bar.setEnabled(Command::Rename, selected == 1 && !bin);
     // The app pastes from its own list, not the Windows clipboard.
-    bar.setEnabled(Command::Paste, !clipboard_.empty() && !navigating_ && !settings);
+    bar.setEnabled(Command::Paste, !navigating_ && !settings && !bin); // paste() checks the Windows clipboard
     bar.setSortSpec(window_.fileList().sortSpec());
     bar.setViewMode(static_cast<int>(window_.fileList().viewMode()));
     bar.setGroup(static_cast<int>(window_.fileList().groupBy()),
@@ -1373,11 +1866,12 @@ void App::newTab(Path path)
     if (tabs_.count() > 0 && !searchActive_) {
         saveView(tabs_.active(), window_.fileList());
     }
-    tabs_.add(std::move(path)); // becomes the active tab
-    window_.fileList().setSortSpec(sortSlot(tabs_.active()));
-    tabs_.active().setTitleFromPath();
+    Tab& tab = tabs_.add(std::move(path)); // becomes the active tab
+    loadViewSettings(tab);
+    window_.fileList().setSortSpec(sortSlot(tab));
+    tab.setTitleFromPath();
     refreshTabStrip();
-    loadFolder(tabs_.active().currentPath(), [this] { finishNavigation(); },
+    loadFolder(tab.currentPath(), [this] { finishNavigation(); },
                [this] { showActiveTab(); });
 }
 
@@ -1423,8 +1917,17 @@ void App::nextTab()
 
 void App::saveActiveSort()
 {
-    if (tabs_.count() > 0) {
-        sortSlot(tabs_.active()) = window_.fileList().sortSpec();
+    if (tabs_.count() == 0) {
+        return;
+    }
+    SortSpec& slot = sortSlot(tabs_.active());
+    const SortSpec now = window_.fileList().sortSpec();
+    const bool changed = slot.column != now.column || slot.direction != now.direction ||
+                         slot.foldersFirst != now.foldersFirst;
+    slot = now;
+    if (changed) { // best effort: a failed save only loses the remembered sort
+        const bool downloads = isDownloadsFolder(tabs_.active().listing.folder);
+        static_cast<void>(saveSetting(downloads ? L"downloadsSort" : L"sort", sortText(now)));
     }
 }
 
@@ -1452,19 +1955,26 @@ void App::refreshTabStrip()
     std::vector<std::wstring> titles;
     titles.reserve(tabs_.count());
     for (size_t i = 0; i < tabs_.count(); ++i) {
-        titles.push_back(tabs_.at(i).title);
+        const Path& shown = tabs_.at(i).currentPath();
+        titles.push_back(isRecycleBin(shown) ? L"Recycle Bin" : isThisPc(shown) ? L"This PC" : tabs_.at(i).title);
     }
     window_.tabStrip().setTabs(titles, tabs_.activeIndex());
 }
 
 void App::copySelection(bool cut)
 {
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
+        return;
+    }
     std::vector<Path> paths = window_.fileList().selectedPaths();
     if (paths.empty()) {
         return;
     }
     clipboard_ = std::move(paths);
     clipboardIsCut_ = cut;
+    if (!platform::setClipboardFiles(window_.handle(), clipboard_, cut)) {
+        showError(L"Cannot copy to the clipboard", GetLastError());
+    }
     updateCommandState();
 }
 
@@ -1484,7 +1994,11 @@ void App::copyAsPath()
 
 void App::paste()
 {
-    if (clipboard_.empty() || navigating_) { // the current folder is about to change
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active()) || navigating_) { // the current folder is about to change
+        return;
+    }
+    // The Windows clipboard is the source, so files copied in Explorer paste here too.
+    if (!platform::getClipboardFiles(window_.handle(), clipboard_, clipboardIsCut_)) {
         return;
     }
     FileOp op;
@@ -1496,6 +2010,13 @@ void App::paste()
 
 void App::deleteSelection()
 {
+    if (inThisPc(tabs_.active())) {
+        return;
+    }
+    if (inBin(tabs_.active())) { // Delete in the bin means delete permanently
+        binCommand(FileOpKind::Purge, false);
+        return;
+    }
     std::vector<Path> paths = window_.fileList().selectedPaths();
     if (paths.empty()) {
         return;
@@ -1506,9 +2027,93 @@ void App::deleteSelection()
     runOperation(std::move(op), L"Deleting...");
 }
 
+void App::permanentDelete()
+{
+    if (inThisPc(tabs_.active())) {
+        return;
+    }
+    if (inBin(tabs_.active())) { // the bin has its own permanent delete
+        binCommand(FileOpKind::Purge, false);
+        return;
+    }
+    if (running_ || navigating_ || window_.settingsVisible()) {
+        return;
+    }
+    std::vector<Path> paths = window_.fileList().selectedPaths();
+    if (paths.empty()) {
+        return;
+    }
+    const std::wstring what = paths.size() == 1 ? std::wstring(L"this item")
+                                                : std::to_wstring(paths.size()) + L" items";
+    if (MessageBoxW(window_.handle(), (L"Permanently delete " + what + L"?\nThis cannot be undone.").c_str(),
+                    L"FileCrawler", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return;
+    }
+    FileOp op;
+    op.kind = FileOpKind::Delete;
+    op.toRecycleBin = false;
+    op.sources = std::move(paths);
+    runOperation(std::move(op), L"Deleting...");
+}
+
 void App::renameSelection()
 {
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
+        return;
+    }
+    if (window_.fileList().beginRename()) {
+        return; // edits in place; the result arrives in commitRename()
+    }
     std::vector<Path> paths = window_.fileList().selectedPaths();
+    if (paths.size() > 1) { // multi-rename: "base (1).ext", "base (2).ext", ... as one undoable batch
+        if (running_ || navigating_) {
+            return;
+        }
+        auto base = ui::promptForText(window_.handle(), L"Rename", L"Base name:", L"");
+        if (!base) {
+            return;
+        }
+        if (!isValidName(*base)) {
+            showError(L"The name is empty or contains characters that are not allowed.");
+            return;
+        }
+        FileOp op;
+        op.kind = FileOpKind::Rename;
+        op.newName = *base; // marks the op complete; the real names are in newNames
+        size_t skipped = 0;
+        for (size_t i = 0; i < paths.size(); ++i) {
+            const Path& path = paths[i];
+            const size_t slash = path.find_last_of(L"\\/");
+            const DWORD attributes = GetFileAttributesW(path.c_str());
+            if (slash == Path::npos || attributes == INVALID_FILE_ATTRIBUTES) {
+                ++skipped;
+                continue;
+            }
+            const std::wstring oldName = path.substr(slash + 1);
+            const size_t dot = oldName.find_last_of(L'.');
+            std::wstring name = *base + L" (" + std::to_wstring(i + 1) + L")";
+            if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) && dot != std::wstring::npos && dot > 0) {
+                name += oldName.substr(dot);
+            }
+            if (GetFileAttributesW((path.substr(0, slash + 1) + name).c_str()) != INVALID_FILE_ATTRIBUTES) {
+                ++skipped; // taken (or it is this item's own name)
+                continue;
+            }
+            op.sources.push_back(path);
+            op.newNames.push_back(std::move(name));
+        }
+        const std::wstring note = std::to_wstring(skipped) + L" item(s) skipped: the new name already exists.";
+        const ui::Theme theme = isDark_ ? ui::Theme::dark() : ui::Theme::light();
+        if (op.sources.empty()) {
+            ui::MessageDialog::show(window_.handle(), L"Nothing renamed. " + note, theme, true);
+            return;
+        }
+        runOperation(std::move(op), L"Renaming...");
+        if (skipped > 0) {
+            ui::MessageDialog::show(window_.handle(), note, theme, false);
+        }
+        return;
+    }
     if (paths.size() != 1) {
         return;
     }
@@ -1519,19 +2124,30 @@ void App::renameSelection()
     if (!name || *name == oldName) {
         return;
     }
-    if (!isValidName(*name)) {
-        showError(L"The name is empty or contains characters that are not allowed.");
+    commitRename(paths[0], *name);
+}
+
+void App::commitRename(const Path& path, const std::wstring& name)
+{
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
         return;
+    }
+    if (!isValidName(name)) {
+        showError(L"The name is empty or contains characters that are not allowed.");
+        return; // the edit is already closed; the old name stays
     }
     FileOp op;
     op.kind = FileOpKind::Rename;
-    op.sources = std::move(paths);
-    op.newName = std::move(*name);
+    op.sources.push_back(path);
+    op.newName = name;
     runOperation(std::move(op), L"Renaming...");
 }
 
 void App::newFolder()
 {
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
+        return;
+    }
     if (navigating_) {
         return;
     }
@@ -1550,9 +2166,36 @@ void App::newFolder()
     runOperation(std::move(op), L"Creating folder...");
 }
 
+void App::newFile(bool askName)
+{
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
+        return;
+    }
+    if (navigating_) {
+        return;
+    }
+    std::wstring name = L"New Text Document.txt";
+    if (askName) {
+        auto typed = ui::promptForText(window_.handle(), L"New file", L"File name:", L"New file");
+        if (!typed) {
+            return;
+        }
+        if (!isValidName(*typed)) {
+            showError(L"The name is empty or contains characters that are not allowed.");
+            return;
+        }
+        name = std::move(*typed);
+    }
+    FileOp op;
+    op.kind = FileOpKind::NewFile;
+    op.destination = tabs_.active().currentPath();
+    op.newName = std::move(name);
+    runOperation(std::move(op), L"Creating file...");
+}
+
 void App::dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination)
 {
-    if (paths.empty() || destination.empty()) {
+    if (paths.empty() || destination.empty() || isRecycleBin(destination) || isThisPc(destination) || inBin(tabs_.active())) {
         return;
     }
     const bool move = (effect & DROPEFFECT_MOVE) != 0;
@@ -1657,15 +2300,15 @@ void App::mapProject()
         return; // one run at a time
     }
     const Path folder = tabs_.active().currentPath();
-    if (!Navigator::parent(folder)) {
+    if (isRecycleBin(folder) || isThisPc(folder) || !Navigator::parent(folder)) {
         showError(L"Open a project folder first. Project Crawler does not map a whole drive.");
         return;
     }
     mapping_ = true;
     window_.commandBar().setCrawlerBusy(true);
     // Detached so closing the app never waits for the script.
-    std::thread([folder, hwnd = window_.handle()] {
-        auto* result = new platform::ProjectMap(platform::buildProjectMap(folder));
+    std::thread([folder, keep = window_.crawlerKeepsFile(), hwnd = window_.handle()] {
+        auto* result = new platform::ProjectMap(platform::buildProjectMap(folder, keep));
         if (!PostMessageW(hwnd, ui::kMapDoneMessage, 0, reinterpret_cast<LPARAM>(result))) {
             delete result;
         }
@@ -1679,17 +2322,26 @@ void App::finishProjectMap(LPARAM data)
     window_.commandBar().setCrawlerBusy(false); // back to grey is the "copied" signal
     if (!map->error.empty()) {
         showError(map->error);
-    } else if (!platform::copyToClipboard(window_.handle(), map->text)) {
+    } else if (!platform::copyFileToClipboard(window_.handle(), map->file)) {
         showError(L"The map was written, but it could not be copied to the clipboard.", GetLastError());
     }
 }
 
 void App::startSearch(const std::wstring& query)
 {
-    if (query.empty()) {
+    if (inBin(tabs_.active()) || inThisPc(tabs_.active())) {
         return;
     }
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const SearchFilter filter = SearchFilter::parse(
+        query, (static_cast<uint64_t>(now.dwHighDateTime) << 32) | now.dwLowDateTime);
+    if (filter.name.empty() && !filter.active()) {
+        return;
+    }
+    static_cast<void>(saveSetting(L"searchHistory", pushHistory(loadSetting(L"searchHistory"), query))); // best effort
     stopSearchWorker();
+    unwatchFolder();
     cancelLoad();
     window_.setSettingsVisible(false);
 
@@ -1700,6 +2352,7 @@ void App::startSearch(const std::wstring& query)
     searchResults_ = Listing{};
     searchResults_.folder = tab.currentPath();
     searchEngine_ = makeSearchEngine(tab.currentPath());
+    searchEngine_->setFilter(filter);
     searchActive_ = true;
     ++searchId_;
 
@@ -1709,8 +2362,8 @@ void App::startSearch(const std::wstring& query)
     refreshTabStrip();
 
     const HWND hwnd = window_.handle();
-    searchWorker_ = std::thread([engine = searchEngine_.get(), root = tab.currentPath(), query, hwnd,
-                                 id = searchId_] {
+    searchWorker_ = std::thread([engine = searchEngine_.get(), root = tab.currentPath(),
+                                 name = filter.name, hwnd, id = searchId_] {
         auto batch = std::make_unique<std::vector<FileEntry>>();
         const auto flush = [&] {
             if (batch->empty()) {
@@ -1723,7 +2376,7 @@ void App::startSearch(const std::wstring& query)
             }
             batch = std::make_unique<std::vector<FileEntry>>();
         };
-        engine->search(root, query, [&](const FileEntry& entry) {
+        engine->search(root, name, [&](const FileEntry& entry) {
             batch->push_back(entry);
             if (batch->size() >= kSearchBatchSize) {
                 flush();
@@ -1773,21 +2426,51 @@ void App::cancelSearch()
 
 void App::undoLast()
 {
+    Log::info(L"undo: requested, items=" + std::to_wstring(undo_.size()) +
+              L" running=" + std::to_wstring(running_ != nullptr) +
+              L" navigating=" + std::to_wstring(navigating_));
     if (undo_.empty() || running_ || navigating_ || window_.settingsVisible()) {
         return;
     }
+    // Redo replays the original operation on the restored paths.
+    FileOp redo = undoOp_;
+    redo.kind = undoKind_ == FileOpKind::NewFile ? FileOpKind::Restore : undoKind_;
+    redo.toRecycleBin = true;
+    redo.sources.clear();
+    for (const UndoItem& item : undo_) {
+        redo.sources.push_back(item.from);
+    }
+    if (!undoOp_.newNames.empty()) { redo = FileOp{}; } // a batch rename has no single name to replay
     FileOp op;
     op.kind = FileOpKind::Undo;
     op.undoOf = undoKind_;
     op.undo = std::move(undo_);
-    undo_.clear(); // one level: no redo, and a failed restore is not retried
+    undo_.clear(); // one level: a failed restore is not retried
     runOperation(std::move(op), L"Undoing...");
+    redo_ = std::move(redo); // after runOperation, which clears redo_ for every other kind
+}
+
+void App::redoLast()
+{
+    if (redo_.sources.empty() || running_ || navigating_ || window_.settingsVisible()) {
+        return;
+    }
+    FileOp op = std::move(redo_);
+    redo_ = FileOp{};
+    const FileOpKind kind = op.kind;
+    runOperation(std::move(op), kind == FileOpKind::Move     ? L"Moving..."
+                                : kind == FileOpKind::Rename ? L"Renaming..."
+                                : kind == FileOpKind::Restore ? L"Restoring..."
+                                                              : L"Deleting...");
 }
 
 void App::runOperation(FileOp op, const wchar_t* text)
 {
     if (running_) {
         return; // one operation at a time
+    }
+    if (op.kind != FileOpKind::Undo) {
+        redo_ = FileOp{}; // any new operation ends the redo chain
     }
     running_ = std::make_unique<RunningOp>();
     running_->op = std::move(op);
@@ -1816,20 +2499,52 @@ void App::finishOperation()
             showError(result.error().message, result.error().win32);
         }
     } else if (running_->op.kind == FileOpKind::Move) {
-        clipboard_.clear(); // a cut can be pasted only once
+        if (clipboardIsCut_ && !clipboard_.empty()) {
+            platform::clearClipboardFiles(window_.handle()); // a cut can be pasted only once
+        }
+        clipboard_.clear();
     }
-    // Only Delete (to Recycle Bin), Rename and Move are undoable. Any other operation,
+    // Only Delete (to Recycle Bin), Rename, Move and NewFile are undoable. Any other operation,
     // including a permanent delete (no resulting items) and Undo itself, clears the record.
     // A cancelled or partly failed operation keeps what did succeed.
     const FileOpKind kind = running_->op.kind;
-    if (kind == FileOpKind::Delete || kind == FileOpKind::Rename || kind == FileOpKind::Move) {
+    if (kind == FileOpKind::Undo && !result.ok()) {
+        redo_ = FileOp{}; // a partial or failed undo cannot be replayed safely
+    }
+    Path created; // set for a new file: selected and renamed in place after the reload
+    if ((kind == FileOpKind::Delete && running_->op.toRecycleBin) || kind == FileOpKind::Rename ||
+        kind == FileOpKind::Move) {
         undo_ = std::move(running_->job.undo);
         undoKind_ = kind;
+        undoOp_.destination = running_->op.destination;
+        undoOp_.newName = running_->op.newName;
+        undoOp_.newNames = running_->op.newNames;
+    } else if (kind == FileOpKind::NewFile && result.ok()) {
+        undo_.clear();
+        undo_.push_back({running_->job.created, {}});
+        undoKind_ = kind;
+        created = running_->job.created;
     } else {
         undo_.clear();
     }
+    Log::info(L"undo: op " + std::to_wstring(static_cast<int>(kind)) + L" finished, undoable items=" +
+              std::to_wstring(undo_.size()));
     running_.reset();
-    refreshFolder();
+    // The progress dialog can leave focus on nothing, and Ctrl+Z is only translated while the list has it.
+    const HWND focus = GetFocus();
+    if (focus == nullptr || focus == window_.handle()) {
+        Log::info(L"undo: focus was lost, returning it to the file list");
+        SetFocus(window_.fileList().handle());
+    }
+    if (created.empty()) {
+        refreshFolder();
+    } else if (!navigating_) { // select the new item and edit its name in place
+        selectAfterLoad_ = created;
+        loadFolder(tabs_.active().currentPath(), [this] {
+            SetFocus(window_.fileList().handle());
+            window_.fileList().beginRename();
+        });
+    }
 }
 
 } // namespace fc::app

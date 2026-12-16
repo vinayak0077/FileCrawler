@@ -40,6 +40,8 @@ inline constexpr int kCommandBuildIndex = 114;
 inline constexpr int kCommandSettings = 115;
 inline constexpr int kCommandCrawlerSettings = 116; // the ProjectCrawler row in Settings > Tools
 inline constexpr int kCommandUndo = 117;
+inline constexpr int kCommandCrawlerCopyOnly = 130; // options on Settings > ProjectCrawler
+inline constexpr int kCommandCrawlerKeepFile = 131;
 // Posted to the main window when the Project Crawler script has finished.
 inline constexpr UINT kMapDoneMessage = WM_APP + 0x200;
 
@@ -72,10 +74,14 @@ public:
     bool settingsVisible() const { return settingsVisible_; }
     void showTools(); // opens Settings on its Tools section
     void applyWindowChrome(const Theme& theme);
+    // ProjectCrawler option: also save the map in the mapped folder, not only copy it.
+    void setCrawlerKeepsFile(bool keep) { crawlerKeepsFile_ = keep; }
+    bool crawlerKeepsFile() const { return crawlerKeepsFile_; }
     // Set only while the shell's "more options" menu is open, so its menu messages reach it.
     void setShellMenu(IContextMenu2* menu2, IContextMenu3* menu3) { shellMenu2_ = menu2; shellMenu3_ = menu3; }
 
     std::function<void(int)> onCommand;
+    std::function<void(bool)> onCrawlerKeepsFileChanged;
     // The file list selection changed (MainWindow owns FileList::onSelectionChanged for the preview).
     std::function<void()> onSelectionChanged;
     // WM_FC_JOB_DONE, WM_FC_PROGRESS and WM_FC_SEARCH_HITS posted by worker threads.
@@ -89,6 +95,7 @@ private:
     void showCrawlerPage(bool open);
     void paintSettings(HDC dc, const RECT& page) const;
     void drawToolButton(const DRAWITEMSTRUCT& item) const;
+    void drawCrawlerOption(const DRAWITEMSTRUCT& item) const;
     void updateFont();
     void applyDpi();
     void paintBackground(HDC dc) const;
@@ -109,6 +116,9 @@ private:
     bool settingsVisible_ = false;
     bool crawlerPage_ = false; // Settings > ProjectCrawler instead of the Tools list
     HWND toolButton_ = nullptr; // "ProjectCrawler" on the Tools list, "Back" on its page
+    HWND copyOnlyButton_ = nullptr;
+    HWND keepFileButton_ = nullptr;
+    bool crawlerKeepsFile_ = false;
     TabStrip tabStrip_;
     AddressBar addressBar_;
     SearchBox searchBox_;

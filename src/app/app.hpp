@@ -18,6 +18,7 @@
 #include "core/result.hpp"
 #include "core/search.hpp"
 #include "core/tab.hpp"
+#include "platform/folder_watcher.hpp"
 #include "platform/mft_search.hpp"
 #include "ui/main_window.hpp"
 #include "ui/progress_dialog.hpp"
@@ -53,12 +54,21 @@ private:
     void refreshFolder();
     void reloadIfStale();
     void showListing(Tab& tab);
+    void watchActiveFolder();
+    void unwatchFolder();
+    void folderChanged(size_t id, bool gone);
+    void handleFolderGone();
+    void resumeAfterMinimize();
+    static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                       UINT_PTR id, DWORD_PTR data);
     static void CALLBACK loadingTimer(HWND hwnd, UINT message, UINT_PTR id, DWORD time);
     void goBack();
     void goForward();
     void goUp();
     void openEntry(const FileEntry& entry);
     void showContextMenu(POINT screen, const FileEntry* entry); // null entry = empty space
+    void showBinMenu(POINT screen, const FileEntry* entry);     // Recycle Bin view only
+    void binCommand(FileOpKind kind, bool all);                 // Restore / Purge; all = whole bin
     void showError(const std::wstring& message, unsigned long win32 = 0);
     void updateNavigationState();
     void updateCommandState();
@@ -77,11 +87,15 @@ private:
     void copyAsPath();
     void paste();
     void deleteSelection();
+    void permanentDelete();
     void renameSelection();
+    void commitRename(const Path& path, const std::wstring& name);
     void newFolder();
+    void newFile(bool askName);
     void runOperation(FileOp op, const wchar_t* text);
     void finishOperation();
     void undoLast();
+    void redoLast();
     void dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination);
 
     void startSearch(const std::wstring& query);
@@ -105,6 +119,8 @@ private:
     bool clipboardIsCut_ = false;
     std::vector<UndoItem> undo_; // last Delete/Rename/Move only; empty = nothing to undo
     FileOpKind undoKind_ = FileOpKind::Move;
+    FileOp undoOp_; // destination and newName of the last undoable op
+    FileOp redo_;   // what Redo replays; empty sources = nothing to redo
     std::unique_ptr<RunningOp> running_;
     std::thread worker_;
     std::unique_ptr<SearchEngine> searchEngine_;
@@ -121,6 +137,13 @@ private:
     std::thread indexWorker_;
     bool indexBuilding_ = false;
     bool mapping_ = false;
+    enum class Stale { None, Changed, Gone };
+    platform::FolderWatcher watcher_;
+    Path watchedPath_;
+    size_t watchId_ = 0;
+    Stale stale_ = Stale::None; // what happened to the folder while minimized
+    bool renameDirty_ = false;  // a refresh was skipped while an in-place edit was open
+    Path selectAfterLoad_; // selected once a load shows its folder, then cleared
 };
 
 } // namespace fc::app

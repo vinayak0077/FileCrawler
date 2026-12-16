@@ -28,6 +28,8 @@ constexpr UINT kGroupFirst = 11; // None, Name, Date modified, Type, Size
 constexpr UINT kGroupLast = 15;
 constexpr UINT kGroupAsc = 16;
 constexpr UINT kGroupDesc = 17;
+constexpr UINT kHiddenId = 21;
+constexpr UINT kExtensionsId = 22;
 
 struct ButtonDef {
     const wchar_t* glyph;
@@ -631,9 +633,13 @@ void CommandBar::showViewMenu()
     HMENU menu = CreatePopupMenu();
     appendViewItems(menu, 0);
     appendGroupMenu(menu);
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING | (showHidden_ ? MF_CHECKED : 0u), kHiddenId, L"Hidden items");
+    AppendMenuW(menu, MF_STRING | (showExtensions_ ? MF_CHECKED : 0u), kExtensionsId, L"File name extensions");
     const int id = trackMenu(menu, kViewIndex);
-    applyView(id); // ignores the group ids
+    applyView(id); // ignores the group and toggle ids
     applyGroup(id);
+    applyShow(id);
 }
 
 void CommandBar::appendGroupMenu(HMENU menu) const
@@ -670,6 +676,15 @@ void CommandBar::applyGroup(int id)
         onGroup(static_cast<int>(choice - kGroupFirst), groupDirection_);
     } else {
         onGroup(groupBy_, static_cast<int>(choice - kGroupAsc));
+    }
+}
+
+void CommandBar::applyShow(int id)
+{
+    if (onShowOptions && id == static_cast<int>(kHiddenId)) {
+        onShowOptions(!showHidden_, showExtensions_);
+    } else if (onShowOptions && id == static_cast<int>(kExtensionsId)) {
+        onShowOptions(showHidden_, !showExtensions_);
     }
 }
 

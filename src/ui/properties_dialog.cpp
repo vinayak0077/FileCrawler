@@ -16,9 +16,11 @@ namespace fc::ui {
 namespace {
 
 constexpr UINT kJobDoneMessage = WM_APP + 1;  // WM_FC_JOB_DONE
-constexpr int kRowCount = 7;
+constexpr int kRowCount = 8;
 constexpr int kSizeRow = 3;
 constexpr int kFirstValueId = 100;
+constexpr int kReadOnlyId = 200;
+constexpr int kHiddenId = 201;
 constexpr int kRowHeight = 24;
 constexpr int kLabelWidth = 80;
 constexpr int kValueWidth = 340;
@@ -26,12 +28,14 @@ constexpr int kMargin = 12;
 constexpr int kButtonWidth = 80;
 constexpr int kButtonHeight = 26;
 
-const wchar_t* const kLabels[kRowCount] = {L"Name:",    L"Path:",     L"Type:",      L"Size:",
-                                           L"Created:", L"Modified:", L"Attributes:"};
+const wchar_t* const kLabels[kRowCount] = {L"Name:",     L"Path:",     L"Type:",     L"Size:",
+                                           L"Created:",  L"Modified:", L"Accessed:", L"Attributes:"};
 
 struct State {
     Path path;
     bool isDirectory = false;
+    bool editable = false;  // true only when attributes were read and the item is not a reparse point
+    DWORD attributes = 0;
     platform::FolderSizeJob job;
 };
 
@@ -99,6 +103,9 @@ void initDialog(HWND dlg, State& state) {
     values[1] = path;
     if (found) {
         state.isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        state.attributes = data.dwFileAttributes;
+        // Reparse points are left read-only: SetFileAttributesW may act on the link target.
+        state.editable = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
         SHFILEINFOW info{};
         SHGetFileInfoW(path.c_str(), data.dwFileAttributes, &info, sizeof(info),
                        SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
@@ -107,23 +114,39 @@ void initDialog(HWND dlg, State& state) {
         values[3] = state.isDirectory ? L"Calculating..." : formatBytes(size);
         values[4] = formatTime(data.ftCreationTime);
         values[5] = formatTime(data.ftLastWriteTime);
-        values[6] = attributesText(data.dwFileAttributes);
+        values[6] = formatTime(data.ftLastAccessTime);
+        values[7] = attributesText(data.dwFileAttributes);
     } else {
-        values[2] = values[3] = values[4] = values[5] = values[6] = L"Unavailable";
+        values[2] = values[3] = values[4] = values[5] = values[6] = values[7] = L"Unavailable";
     }
 
+    const int valueX = kMargin + kLabelWidth + 8;
     for (int i = 0; i < kRowCount; ++i) {
         const int y = kMargin + i * kRowHeight;
         addChild(dlg, L"STATIC", kLabels[i], SS_LEFT | SS_NOPREFIX, 0, kMargin, y, kLabelWidth, 20, dpi);
         const DWORD style = SS_NOPREFIX | (i == 1 ? SS_PATHELLIPSIS : SS_ENDELLIPSIS);
-        addChild(dlg, L"STATIC", values[i].c_str(), style, kFirstValueId + i,
-                 kMargin + kLabelWidth + 8, y, kValueWidth, 20, dpi);
+        addChild(dlg, L"STATIC", values[i].c_str(), style, kFirstValueId + i, valueX, y, kValueWidth, 20,
+                 dpi);
+    }
+
+    const int checkY = kMargin + kRowCount * kRowHeight + 4;
+    addChild(dlg, L"BUTTON", L"Read-only", WS_TABSTOP | BS_AUTOCHECKBOX, kReadOnlyId, valueX, checkY, 120,
+             20, dpi);
+    addChild(dlg, L"BUTTON", L"Hidden", WS_TABSTOP | BS_AUTOCHECKBOX, kHiddenId, valueX + 130, checkY, 120,
+             20, dpi);
+    CheckDlgButton(dlg, kReadOnlyId, (state.attributes & FILE_ATTRIBUTE_READONLY) ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(dlg, kHiddenId, (state.attributes & FILE_ATTRIBUTE_HIDDEN) ? BST_CHECKED : BST_UNCHECKED);
+    if (!state.editable) {
+        EnableWindow(GetDlgItem(dlg, kReadOnlyId), FALSE);
+        EnableWindow(GetDlgItem(dlg, kHiddenId), FALSE);
     }
 
     const int clientW = kMargin * 2 + kLabelWidth + 8 + kValueWidth;
-    const int buttonY = kMargin + kRowCount * kRowHeight + 8;
+    const int buttonY = checkY + kRowHeight + 4;
     const int clientH = buttonY + kButtonHeight + kMargin;
-    addChild(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK, clientW - kMargin - kButtonWidth,
+    addChild(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK,
+             clientW - kMargin - 2 * kButtonWidth - 8, buttonY, kButtonWidth, kButtonHeight, dpi);
+    addChild(dlg, L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, clientW - kMargin - kButtonWidth,
              buttonY, kButtonWidth, kButtonHeight, dpi);
 
     RECT rc{0, 0, MulDiv(clientW, static_cast<int>(dpi), 96), MulDiv(clientH, static_cast<int>(dpi), 96)};
@@ -139,6 +162,25 @@ void initDialog(HWND dlg, State& state) {
     if (state.isDirectory) state.job.start(path, dlg, kJobDoneMessage);
 }
 
+// Returns false (and keeps the dialog open) if the write fails.
+bool applyAttributes(HWND dlg, const State& state) {
+    if (!state.editable) return true;
+    DWORD attrs = state.attributes;
+    auto apply = [&](int id, DWORD bit) {
+        if (IsDlgButtonChecked(dlg, id) == BST_CHECKED) {
+            attrs |= bit;
+        } else {
+            attrs &= ~bit;
+        }
+    };
+    apply(kReadOnlyId, FILE_ATTRIBUTE_READONLY);
+    apply(kHiddenId, FILE_ATTRIBUTE_HIDDEN);
+    if (attrs == state.attributes) return true;
+    if (SetFileAttributesW(state.path.c_str(), attrs != 0 ? attrs : FILE_ATTRIBUTE_NORMAL)) return true;
+    MessageBoxW(dlg, L"Could not change the attributes.", L"Properties", MB_OK | MB_ICONWARNING);
+    return false;
+}
+
 INT_PTR CALLBACK dialogProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_INITDIALOG:
@@ -146,7 +188,13 @@ INT_PTR CALLBACK dialogProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
         initDialog(dlg, *reinterpret_cast<State*>(lp));
         return TRUE;
     case WM_COMMAND:
-        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+        if (LOWORD(wp) == IDOK) {
+            const auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(dlg, DWLP_USER));
+            if (state && !applyAttributes(dlg, *state)) return TRUE;
+            EndDialog(dlg, 0);
+            return TRUE;
+        }
+        if (LOWORD(wp) == IDCANCEL) {
             EndDialog(dlg, 0);
             return TRUE;
         }

@@ -26,6 +26,8 @@ public:
     std::function<void(size_t)> onClose;
     std::function<void()> onNew;
     std::function<void(size_t index, std::vector<Path> paths, DWORD effect)> onDropOnTab;
+    std::function<void(size_t from, size_t to)> onMove;
+    std::function<void(size_t index)> onTearOff;
 
 private:
     enum class HitKind { None, Tab, Close, New };
@@ -57,6 +59,8 @@ private:
     size_t tabAtScreenPoint(POINT screen) const;
     void setDropTab(size_t index);
     void releaseDropTarget();
+    void updateDrag(POINT pt);
+    void paintInsertion(HDC dc, const RECT& client);
 
     static constexpr size_t kNoTab = static_cast<size_t>(-1);
 
@@ -68,6 +72,10 @@ private:
     size_t focus_ = 0;  // titles_.size() means the new-tab button
     Hit hot_;
     Hit pressed_;
+    POINT downPt_{};
+    bool dragging_ = false;
+    bool outside_ = false;          // dragged far above or below the strip
+    size_t insert_ = kNoTab;        // slot the dragged tab would land in
     HFONT uiFont_ = nullptr;
     HFONT iconFont_ = nullptr;
     int fontDpi_ = 0;

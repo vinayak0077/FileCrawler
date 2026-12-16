@@ -16,7 +16,8 @@ public:
     explicit DragSource(std::vector<Path> paths);
 
     // Blocks in the OLE drag loop. Returns the effect the target performed.
-    static DWORD startDrag(const std::vector<Path>& paths);
+    // image: optional 32-bit ARGB drag image (ownership passes to the callee).
+    static DWORD startDrag(const std::vector<Path>& paths, HBITMAP image = nullptr, SIZE size = {});
 
     // IUnknown
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override;
@@ -40,8 +41,15 @@ public:
     HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA** result) override;
 
 private:
-    ~DragSource() = default;
+    ~DragSource();
     HGLOBAL buildDropFiles() const;
+
+    struct Extra {
+        FORMATETC format;
+        STGMEDIUM medium;
+    };
+    const Extra* findExtra(const FORMATETC* format) const;
+    std::vector<Extra> extras_; // the drag helper keeps its image bits here via SetData
 
     std::vector<Path> paths_;
     std::atomic<ULONG> refs_{1};

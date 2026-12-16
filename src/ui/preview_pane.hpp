@@ -6,6 +6,8 @@
 #include "core/path.hpp"
 #include "core/result.hpp"
 
+struct IPreviewHandler;
+
 namespace fc::ui {
 
 class PreviewPane {
@@ -24,17 +26,22 @@ public:
     void setSelection(const FileEntry* entry);
 
 private:
-    enum class Mode { Empty, Image, Text, Info };
+    enum class Mode { Empty, Image, Text, Info, Handler };
 
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void refresh();
     bool loadImage(const Path& path);
     bool loadText(const Path& path);
+    bool loadHandler();
+    void unloadHandler();
+    void onSettled();
     void releaseBitmap();
     void paint();
 
     HWND hwnd_ = nullptr;
     HWND edit_ = nullptr;
+    HWND host_ = nullptr;  // child window that hosts the preview handler
+    IPreviewHandler* handler_ = nullptr; // alive only while a handler preview is shown
     HFONT font_ = nullptr; // owned by the main window
     HBITMAP bitmap_ = nullptr;
     int bitmapWidth_ = 0;

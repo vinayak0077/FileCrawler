@@ -259,7 +259,9 @@ def load_config(argv):
     root = os.path.abspath(argv[1]) if len(argv) > 1 else os.path.dirname(script)
     if not os.path.isdir(root):
         sys.exit("Not a directory: " + root)
-    return {"root": root, "script": script, "out": os.path.join(root, OUTPUT_NAME),
+    global OUTPUT_NAME
+    OUTPUT_NAME = (os.path.basename(root.rstrip(os.sep)) or "project") + "_MAP.md"
+    return {"root": root, "script": script, "out": argv[2] if len(argv) > 2 else os.path.join(root, OUTPUT_NAME),
             "name": os.path.basename(root.rstrip(os.sep)) or root}
 
 

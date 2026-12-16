@@ -1,11 +1,32 @@
 #include "platform/drop_target.hpp"
 
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <string>
 #include <utility>
 
 namespace fc::platform {
+    namespace {
+
+// Right-button drop: Copy here / Move here / Cancel, as in Explorer. NONE if cancelled.
+DWORD askDropEffect(HWND owner, POINTL point, DWORD allowed)
+{
+    HMENU menu = CreatePopupMenu();
+    if (menu == nullptr) {
+        return DROPEFFECT_NONE;
+    }
+    AppendMenuW(menu, MF_STRING | ((allowed & DROPEFFECT_COPY) != 0 ? 0u : MF_GRAYED), 1, L"Copy here");
+    AppendMenuW(menu, MF_STRING | ((allowed & DROPEFFECT_MOVE) != 0 ? 0u : MF_GRAYED), 2, L"Move here");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, 3, L"Cancel");
+    SetForegroundWindow(GetAncestor(owner, GA_ROOT)); // so a click elsewhere closes the menu
+    const int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, owner, nullptr);
+    DestroyMenu(menu);
+    return id == 1 ? DROPEFFECT_COPY : id == 2 ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
+}
+
+} // namespace
 
 DropTarget* DropTarget::create()
 {
@@ -120,17 +141,33 @@ HRESULT DropTarget::DragEnter(IDataObject* data, DWORD keyState, POINTL point, D
 {
     hasFiles_ = readPaths(data);
     update(keyState, point, effect);
+    if (helper_ == nullptr && data != nullptr) { // only while a drag is over us; without it just no image
+        CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper_));
+    }
+    if (helper_ != nullptr && data != nullptr) {
+        POINT screen{point.x, point.y};
+        helper_->DragEnter(hwnd_, data, &screen, *effect);
+    }
     return S_OK;
 }
 
 HRESULT DropTarget::DragOver(DWORD keyState, POINTL point, DWORD* effect)
 {
     update(keyState, point, effect);
+    if (helper_ != nullptr) {
+        POINT screen{point.x, point.y};
+        helper_->DragOver(&screen, *effect);
+    }
     return S_OK;
 }
 
 HRESULT DropTarget::DragLeave()
 {
+    if (helper_ != nullptr) {
+        helper_->DragLeave();
+        helper_->Release();
+        helper_ = nullptr;
+    }
     hasFiles_ = false;
     paths_.clear();
     if (onLeave) {
@@ -141,11 +178,20 @@ HRESULT DropTarget::DragLeave()
 
 HRESULT DropTarget::Drop(IDataObject* data, DWORD keyState, POINTL point, DWORD* effect)
 {
+    const DWORD allowed = *effect;
     if (!hasFiles_) {
         hasFiles_ = readPaths(data);
     }
     update(keyState, point, effect);
-    const DWORD chosen = *effect;
+    DWORD chosen = *effect;
+    if (helper_ != nullptr && data != nullptr) { // before onDrop, so the image is gone before any dialog
+        POINT screen{point.x, point.y};
+        helper_->Drop(data, &screen, *effect);
+    }
+    if (helper_ != nullptr) {
+        helper_->Release();
+        helper_ = nullptr;
+    }
 
     std::vector<Path> paths = std::move(paths_);
     paths_.clear();
@@ -153,13 +199,14 @@ HRESULT DropTarget::Drop(IDataObject* data, DWORD keyState, POINTL point, DWORD*
     if (onLeave) {
         onLeave();
     }
+    if (chosen != DROPEFFECT_NONE && (keyState & MK_RBUTTON) != 0) {
+        chosen = askDropEffect(hwnd_, point, allowed);
+    }
     if (chosen != DROPEFFECT_NONE && !paths.empty() && onDrop) {
         onDrop(std::move(paths), chosen, POINT{point.x, point.y});
     }
     // We perform moves ourselves, so report Copy: a source that sees Move would delete the originals.
-    if (chosen == DROPEFFECT_MOVE) {
-        *effect = DROPEFFECT_COPY;
-    }
+    *effect = chosen == DROPEFFECT_MOVE ? DROPEFFECT_COPY : chosen;
     return S_OK;
 }
 

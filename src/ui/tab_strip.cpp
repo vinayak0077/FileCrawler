@@ -3,6 +3,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <utility>
 
 #include "core/log.hpp"
@@ -16,6 +17,7 @@ constexpr int kMinTabWidth = 80;
 constexpr int kDefaultTabWidth = 160;
 constexpr int kNewButtonSize = 28;
 constexpr int kCloseSize = 20;
+constexpr int kTearOffDistance = 32;
 
 void fillRect(HDC dc, const RECT& rect, COLORREF color)
 {
@@ -104,6 +106,8 @@ void TabStrip::setTabs(const std::vector<std::wstring>& titles, size_t active) {
     active_ = active;
     focus_ = std::min(focus_, titles_.size());
     pressed_ = {};
+    dragging_ = false;
+    insert_ = kNoTab;
     if (!hwnd_) return;
     refreshHot();  // tabs may have moved under a still cursor
     InvalidateRect(hwnd_, nullptr, FALSE);
@@ -150,7 +154,9 @@ LRESULT TabStrip::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEMOVE: {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd_, 0};
         TrackMouseEvent(&track);
-        setHot(hitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)}));
+        const POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        setHot(hitTest(pt));
+        if (pressed_.kind == HitKind::Tab) updateDrag(pt);
         return 0;
     }
     case WM_MOUSELEAVE:
@@ -163,7 +169,8 @@ LRESULT TabStrip::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return DefWindowProcW(hwnd_, msg, wp, lp);
     case WM_LBUTTONDOWN:
-        pressed_ = hitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+        downPt_ = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        pressed_ = hitTest(downPt_);
         if (pressed_.kind != HitKind::None) {
             SetCapture(hwnd_);
             invalidateHit(pressed_);
@@ -172,12 +179,20 @@ LRESULT TabStrip::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONUP: {
         const Hit pressed = pressed_;
         if (pressed.kind == HitKind::None) return 0;
+        const bool dragged = dragging_;
+        const bool torn = outside_;
+        const size_t to = insert_;
         pressed_ = {};
-        ReleaseCapture();
+        ReleaseCapture();  // WM_CAPTURECHANGED clears the drag state
         invalidateHit(pressed);
+        if (dragged) {
+            // Callbacks go last: they may change the tabs or destroy the window.
+            if (torn && onTearOff) onTearOff(pressed.index);
+            else if (to != kNoTab && onMove) onMove(pressed.index, to);
+            return 0;
+        }
         const Hit hit = hitTest({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
         if (hit != pressed) return 0;
-        // Callbacks go last: they may change the tabs or destroy the window.
         if (hit.kind == HitKind::Tab && onSelect) onSelect(hit.index);
         else if (hit.kind == HitKind::Close && onClose) onClose(hit.index);
         else if (hit.kind == HitKind::New && onNew) onNew();
@@ -187,6 +202,12 @@ LRESULT TabStrip::onMessage(UINT msg, WPARAM wp, LPARAM lp) {
         const Hit pressed = pressed_;
         pressed_ = {};
         invalidateHit(pressed);
+        if (dragging_) {
+            dragging_ = false;
+            outside_ = false;
+            insert_ = kNoTab;
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
         return 0;
     }
     case WM_MBUTTONUP: {
@@ -316,6 +337,41 @@ void TabStrip::refreshHot() {
     hot_ = hitTest(pt);
 }
 
+void TabStrip::updateDrag(POINT pt) {
+    if (!dragging_) {
+        if (std::abs(pt.x - downPt_.x) < GetSystemMetrics(SM_CXDRAG) &&
+            std::abs(pt.y - downPt_.y) < GetSystemMetrics(SM_CYDRAG)) {
+            return;
+        }
+        dragging_ = true;
+    }
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const int slack = scale(kTearOffDistance);
+    outside_ = pt.y < client.top - slack || pt.y > client.bottom + slack;
+
+    size_t target = kNoTab;
+    if (!outside_) {
+        const int gap = scaledMetrics(dpi()).gap;
+        const int slot = (pt.x - gap) / (tabWidth(client) + gap);
+        target = static_cast<size_t>(std::clamp(slot, 0, static_cast<int>(titles_.size()) - 1));
+        if (target == pressed_.index) target = kNoTab;
+    }
+    if (target != insert_) {
+        insert_ = target;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void TabStrip::paintInsertion(HDC dc, const RECT& client) {
+    const Metrics m = scaledMetrics(dpi());
+    const RECT tab = tabRect(insert_, client);
+    const int w = scale(2);
+    // Right edge when moving right, left edge when moving left: where the tab will sit.
+    const int x = insert_ > pressed_.index ? tab.right + m.gap / 2 : tab.left - m.gap / 2;
+    fillRect(dc, {x - w / 2, tab.top, x - w / 2 + w, tab.bottom}, theme_.accent);
+}
+
 size_t TabStrip::tabAtScreenPoint(POINT screen) const
 {
     POINT client = screen;
@@ -437,6 +493,7 @@ void TabStrip::paint() {
         for (size_t i = 0; i < titles_.size(); ++i) {
             paintTab(mem, i, client);
         }
+        if (insert_ != kNoTab && insert_ < titles_.size()) paintInsertion(mem, client);
         RestoreDC(mem, saved);
         paintNewButton(mem, client);
 

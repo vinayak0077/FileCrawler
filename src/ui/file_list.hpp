@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "core/file_entry.hpp"
@@ -43,6 +44,18 @@ public:
     void setViewMode(ViewMode mode);
     ViewMode viewMode() const { return mode_; }
 
+    // Hidden items are dropped in setListing(); extensions are hidden in the shown name only.
+    // The caller re-lists to apply a change.
+    void setShowHidden(bool show) { showHidden_ = show; }
+    void setShowExtensions(bool show) { showExtensions_ = show; }
+
+    // Details columns, one bit per id: Name 0, Size 1, Modified 2, Type 3, Created 4, Dimensions 5.
+    // Name is always on. Applies at once, no re-list needed. Dimensions is off by default.
+    void setColumns(uint32_t mask);
+    uint32_t columns() const { return columnMask_; }
+    // The user changed the header's column checklist; the caller saves the mask.
+    std::function<void(uint32_t)> onColumnsChanged;
+
     // Group headers are shown in Details only; the choice is kept while another view is active.
     void setGroup(GroupBy by, SortDirection direction);
     GroupBy groupBy() const { return group_; }
@@ -74,6 +87,14 @@ public:
     // Scrolls to topIndex, then selects and reveals selectedName if it still exists.
     void restoreView(int topIndex, std::wstring_view selectedName);
 
+    // Renames the only selected row in place. False if impossible (the caller falls back to the dialog).
+    bool beginRename();
+    bool isRenaming() const { return edit_ != nullptr; }
+    // The edit ended with a changed, non-empty name. The path is the file's old path.
+    std::function<void(const Path&, const std::wstring&)> onRename;
+    // An in-place edit has ended (committed, cancelled, or closed because the row vanished).
+    std::function<void()> onRenameEnded;
+
     // The parent forwards WM_NOTIFY here when hwndFrom == handle(). Returns true if handled.
     bool handleNotify(NMHDR* header, LRESULT& result);
     // The parent calls this on WM_FC_THUMB_READY.
@@ -102,6 +123,11 @@ private:
                                          UINT_PTR subclassId, DWORD_PTR refData);
     void fillDispInfo(NMLVDISPINFOW& info);
     void sortBy(int column);
+    void applyColumns(); // rebuilds the header from columnMask_
+    int positionOf(int id) const; // header position of a column id, -1 if hidden
+    void showColumnMenu(POINT screen);
+    // read=false only looks in the cache. Reads the image header on a miss, never a whole file.
+    std::wstring dimensionsText(const FileEntry& entry, bool read);
     void arrange(); // sorts entries_ and rebuilds the group header rows
     void regroup();
     bool isHeader(int row) const
@@ -109,6 +135,7 @@ private:
         return hasHeaders_ && row >= 0 && static_cast<size_t>(row) < entries_.size() &&
                entries_[static_cast<size_t>(row)].path.empty(); // no real entry has an empty path
     }
+    std::wstring displayName(const FileEntry& entry) const; // entry.name stays the real name
     bool headerAtClient(POINT client) const;
     void deselectHeaders(int from, int to);
     void updateHeaderArrows();
@@ -118,6 +145,7 @@ private:
     void activateAt(POINT client);
     void openInNewTabAt(POINT client);
     void beginDrag(int item);
+    HBITMAP dragImage(SIZE& size) const; // 1-3 stacked type icons; the caller hands it to DragSource
     void releaseDropTarget();
     int folderRowAt(POINT screen) const;
     void setDropRow(int row);
@@ -134,6 +162,14 @@ private:
     void setHotRow(int row);
     void updateHotRow();
     void invalidateRow(int row);
+    bool handleRenameMessage(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result);
+    static LRESULT CALLBACK editProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                                     UINT_PTR subclassId, DWORD_PTR refData);
+    void endRename(bool commit, bool restoreFocus);
+    void positionEdit();
+    bool nameRect(int row, RECT& text) const; // same geometry as drawRow / drawTile
+    bool editBox(int row, RECT& box) const;
+    bool onNameText(int row, POINT client) const;
     static LRESULT CALLBACK headerProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                        UINT_PTR subclassId, DWORD_PTR refData);
     void paintHeader(HWND header);
@@ -145,6 +181,8 @@ private:
     GroupBy group_ = GroupBy::None;
     SortDirection groupDirection_ = SortDirection::Asc;
     bool hasHeaders_ = false;
+    bool showHidden_ = false;
+    bool showExtensions_ = true;
     Path folder_;
     platform::DropTarget* dropTarget_ = nullptr;
     int dropRow_ = -1;
@@ -159,6 +197,17 @@ private:
     HIMAGELIST wideSpacer_ = nullptr; // sets the item size in Small icons and List
     int iconPx_ = 0;
     int nameWidth_ = 0; // Name column width in Details
+    static constexpr int kMaxColumns = 6;
+    uint32_t columnMask_ = 0x0F; // Name, Size, Modified, Type
+    int cols_[kMaxColumns] = {}; // ids of the shown columns, in header order
+    int colCount_ = 0;
+    int colWidth_[kMaxColumns] = {}; // last width in px per id; 0 = default
+    struct Dimensions {
+        uint64_t modified; // a changed file is read again
+        uint32_t width;    // 0 = not an image we can read
+        uint32_t height;
+    };
+    std::unordered_map<std::wstring, Dimensions> dims_; // bounded by kDimsCacheMax
     std::map<int, float> glow_; // hover strength (0..1) of the names still lit or fading
     ULONGLONG glowTick_ = 0;
     HFONT uiFont_ = nullptr;
@@ -169,6 +218,15 @@ private:
     LoadState loadState_ = LoadState::Idle;
     std::wstring typed_; // type-ahead buffer
     ULONGLONG typedAt_ = 0;
+    HWND edit_ = nullptr; // exists only while renaming
+    HBRUSH editBrush_ = nullptr;
+    int editRow_ = -1;
+    int editLine_ = 0;
+    int slowRow_ = -1; // row a slow-click may rename
+    Path editPath_;
+    std::wstring editOld_;
+    std::wstring renamedFrom_; // so restoreView can select the file under its new name
+    std::wstring renamedTo_;
     ThumbnailCache cache_;       // declared before worker_, so the worker stops first
     ThumbWorker worker_{cache_};
 };
