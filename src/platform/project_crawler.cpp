@@ -1,3 +1,4 @@
+#include "crawler_engine.hpp"
 #include "platform/project_crawler.hpp"
 
 #include <shlobj.h>
@@ -40,69 +41,29 @@ bool setClipboard(HWND owner, UINT format, HGLOBAL memory)
 
 ProjectMap buildProjectMap(const Path& folder, bool keepInFolder)
 {
-    ProjectMap map;
-    const Path home = exeFolder();
-    if (home.empty()) {
-        map.error = L"Cannot locate the application folder.";
-        return map;
-    }
-    const Path script = home + L"\\project_crawler.py";
-    if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        map.error = L"Cannot find " + script;
-        return map;
-    }
-    // A trailing backslash would escape the closing quote.
-    const Path target = folder.substr(0, folder.find_last_not_of(L"\\/") + 1);
-    const std::wstring name = target.substr(target.find_last_of(L"\\/") + 1) + L"_MAP.md";
-    Path outFolder = target;
-    if (!keepInFolder) {
-        wchar_t temp[MAX_PATH + 1]{};
-        const DWORD length = GetTempPathW(MAX_PATH + 1, temp);
-        if (length == 0 || length > MAX_PATH) {
-            map.error = L"Cannot find the Temp folder.";
-            return map;
+    ProjectMap result{};
+    try {
+        namespace fs = std::filesystem;
+        auto root = fs::canonical(fs::path(folder));
+        auto name = root.filename();
+        if (name.empty()) name = L"project";
+        name += L"_MAP.md";
+        fs::path directory = root;
+        if (!keepInFolder) {
+            directory = fs::temp_directory_path() / L"FileCrawler" / L"ProjectMaps" /
+                std::to_wstring(std::hash<std::wstring>{}(root.wstring()));
+            fs::create_directories(directory);
         }
-        outFolder = Path(temp) + L"FileCrawler"; // GetTempPathW ends with a backslash
-        CreateDirectoryW(outFolder.c_str(), nullptr); // fails harmlessly if it exists
+        const auto output = directory / name;
+        projectcrawler::generate(root, output);
+        result.file = output.wstring();
+    } catch (const std::filesystem::filesystem_error& e) {
+        result.error = L"Project Crawler could not read the folder or save the map. Error " +
+                       std::to_wstring(e.code().value());
+    } catch (const std::exception&) {
+        result.error = L"Project Crawler could not generate the map. Check free space and folder permissions.";
     }
-    const Path out = outFolder + L"\\" + name;
-    DeleteFileW(out.c_str()); // so an old map is never mistaken for the new one
-    std::wstring command = L"python.exe -I -X utf8 \"" + script + L"\" \"" + target + L"\"";
-    if (!keepInFolder) {
-        command += L" \"" + out + L"\"";
-    }
-
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    // Started in the exe folder, so nothing in the mapped folder can be picked up as a program.
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, home.c_str(),
-                        &startup, &process)) {
-        map.error = L"Cannot start Python. Install it and add it to PATH.";
-        return map;
-    }
-    struct Child {
-        PROCESS_INFORMATION& info;
-        ~Child() { CloseHandle(info.hThread); CloseHandle(info.hProcess); }
-    } child{process};
-    const bool finished = WaitForSingleObject(process.hProcess, kTimeoutMs) == WAIT_OBJECT_0;
-    if (!finished) {
-        TerminateProcess(process.hProcess, 1);
-    }
-    DWORD exitCode = 1;
-    GetExitCodeProcess(process.hProcess, &exitCode);
-    if (!finished || exitCode != 0) {
-        map.error = finished ? L"Project Crawler failed (exit code " + std::to_wstring(exitCode) + L")."
-                             : L"Project Crawler took over 5 minutes and was stopped.";
-        return map;
-    }
-
-    if (GetFileAttributesW(out.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        map.error = L"No map at " + out + L". Is project_crawler.py next to the exe up to date?";
-        return map;
-    }
-    map.file = out;
-    return map;
+    return result;
 }
 
 bool copyToClipboard(HWND owner, const std::wstring& text)

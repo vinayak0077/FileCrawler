@@ -1,0 +1,6 @@
+V:\codes\FileCrawler\tests\ui\dialog_tests.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\dialog_tests.obj
+V:\codes\FileCrawler\src\ui\dialog.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\dialog.obj
+V:\codes\FileCrawler\src\ui\input_dialog.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\input_dialog.obj
+V:\codes\FileCrawler\src\ui\message_dialog.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\message_dialog.obj
+V:\codes\FileCrawler\src\ui\notification.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\notification.obj
+V:\codes\FileCrawler\src\ui\theme.cpp;V:\codes\FileCrawler\build-x64\FileCrawlerDialogTests.dir\Release\theme.obj

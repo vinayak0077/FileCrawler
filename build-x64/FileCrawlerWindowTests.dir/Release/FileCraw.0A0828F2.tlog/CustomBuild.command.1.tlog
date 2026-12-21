@@ -1,0 +1,10 @@
+^V:\CODES\FILECRAWLER\CMAKELISTS.TXT
+setlocal
+"C:\Program Files\CMake\bin\cmake.exe" -SV:/codes/FileCrawler -BV:/codes/FileCrawler/build-x64 --check-stamp-file V:/codes/FileCrawler/build-x64/CMakeFiles/generate.stamp
+if %errorlevel% neq 0 goto :cmEnd
+:cmEnd
+endlocal & call :cmErrorLevel %errorlevel% & goto :cmDone
+:cmErrorLevel
+exit /b %1
+:cmDone
+if %errorlevel% neq 0 goto :VCEnd
