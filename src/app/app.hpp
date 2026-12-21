@@ -114,10 +114,11 @@ private:
     void renameSelection();
     void commitRename(const Path& path, const std::wstring& name);
     void newFolder();
-    void newFile(bool askName);
-    void beginCreate(bool directory, const std::wstring& initial);
+    void createItem(int id);
+    int draftItem_ = 0;
+    void beginCreate(bool directory, const std::wstring& initial, int item = 0);
     void commitCreate(const Path& folder, const std::wstring& name, bool directory);
-    void runOperation(FileOp op, const wchar_t* text, bool preview = false);
+    void runOperation(FileOp op, const wchar_t* text, bool preview = false, const char* starter = nullptr);
     void finishOperation();
     void undoLast();
     void redoLast();

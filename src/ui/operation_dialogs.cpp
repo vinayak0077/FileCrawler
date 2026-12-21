@@ -403,22 +403,16 @@ class Review final : public Form {
     bool event(UINT m, WPARAM wp, LPARAM) override
     {
         if (m != WM_COMMAND || HIWORD(wp) != BN_CLICKED) return false;
-        switch (LOWORD(wp)) {
-        case 101: action = Decision::Replace; break;
-        case 102:
-            if (SelectFiles(theme, rows).run(dlg, L"Select replacements", 644, 410, IDCANCEL) != IDOK)
-                return true;
-            action = Decision::Selected;
-            break;
-        case 103: action = Decision::Skip; break;
-        case 104: action = Decision::Both; break;
-        default: return false;
-        }
-        EndDialog(dlg, IDOK);
+        const int command = LOWORD(wp);
+        if (command < 101 || command > 104) return false;
+        if (command == 102 &&
+            SelectFiles(theme, rows).run(dlg, L"Select replacements", 644, 410, IDCANCEL) != IDOK)
+            return true;
+        // Return the exact command. Closing the window can never approve a replacement.
+        EndDialog(dlg, command);
         return true;
     }
 public:
-    Decision action = Decision::Cancel;
     Review(const Theme& t, const Path& path, ConflictFiles& files) : Form(t), folder(path), rows(files) {}
 };
 
@@ -463,8 +457,13 @@ Choice reviewFiles(HWND owner, const Theme& theme, const Path& folder, ConflictF
 {
     if (rows.empty()) return {};
     Review form(theme, folder, rows);
-    if (form.run(owner, L"Resolve file conflicts", 524, 196, IDCANCEL) != IDOK) return {};
-    return {form.action, true};
+    switch (form.run(owner, L"Resolve file conflicts", 524, 196, IDCANCEL)) {
+    case 101: return {Decision::Replace, true};
+    case 102: return {Decision::Selected, true};
+    case 103: return {Decision::Skip, true};
+    case 104: return {Decision::Both, true};
+    default: return {};
+    }
 }
 
 Choice resolveConflict(HWND owner, const Theme& theme, const Path& path, Collision type)

@@ -122,7 +122,9 @@ void IconButton::ensureFont(int dpi)
     if (font_ != nullptr) {
         DeleteObject(font_);
     }
-    font_ = createIconFont(dpi);
+    const bool navigation = glyph_ == L'\xE700' || glyph_ == L'\xE72B' ||
+                            glyph_ == L'\xE72A' || glyph_ == L'\xE74A';
+    font_ = createIconFont(navigation ? MulDiv(dpi, 13, 16) : dpi);
     fontDpi_ = dpi;
 }
 

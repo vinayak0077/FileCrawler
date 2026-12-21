@@ -1,6 +1,7 @@
 #include <cwctype>
 #include "ui/command_bar.hpp"
 #include "ui/icon_pack.hpp"
+#include "core/new_items.hpp"
 
 #include <commctrl.h>
 #include <windowsx.h>
@@ -39,7 +40,7 @@ struct ButtonDef {
 
 // Sort uses E8CB, which is not in the spec's glyph list.
 constexpr ButtonDef kButtons[] = {
-    {L"\uE8F4", L"New folder"}, {L"\uE8C6", L"Cut"},    {L"\uE8C8", L"Copy"}, {L"\uE77F", L"Paste"},
+    {L"\uE710", L"New"}, {L"\uE8C6", L"Cut"},    {L"\uE8C8", L"Copy"}, {L"\uE77F", L"Paste"},
     {L"\uE8AC", L"Rename"},     {L"\uE74D", L"Delete"}, {L"\uE8CB", L"Sort"},
     {L"\uE8A9", L"View"},
     {L"", L"Project Crawler"}, // drawn from the icon pack, never as text
@@ -450,6 +451,7 @@ void CommandBar::layoutButtons()
             GetTextExtentPoint32W(dc, kButtons[i].label, lstrlenW(kButtons[i].label), &text);
             width = m.padding * 3 + m.iconPixelSize + text.cx;
         }
+        if (i == 0 && !iconsOnly_) width += m.padding * 2;
         if (i == kCrawlerIndex) { // pinned to the right edge when there is room
             x = std::max(x, static_cast<int>(client.right) - m.padding - width);
         }
@@ -509,6 +511,18 @@ void CommandBar::paint(HDC dc) const
                       iconColor);
             drawLabel(dc, uiFont_, kButtons[i].label, {iconRight + m.padding, r.top, r.right, r.bottom}, DT_LEFT,
                       textColor);
+        }
+
+        if (i == 0 && !iconsOnly_) {
+            const LONG cx = r.right - m.padding - m.gap;
+            const LONG cy = (r.top + r.bottom) / 2;
+            const LONG half = MulDiv(3, m.dpi, 96);
+            const POINT arrow[] = {{cx - half, cy - half / 2}, {cx, cy + half / 2},
+                                   {cx + half, cy - half / 2}};
+            const auto old = SelectObject(dc, GetStockObject(DC_PEN));
+            SetDCPenColor(dc, enabled ? theme_.textMuted : muted);
+            Polyline(dc, arrow, 3);
+            SelectObject(dc, old);
         }
 
         if (hasFocus && i == focused_) {
@@ -638,6 +652,40 @@ void CommandBar::applyView(int choice)
     }
 }
 
+HMENU CommandBar::makeNewMenu()
+{
+    HMENU root = CreatePopupMenu();
+    if (!root) return nullptr;
+    HMENU section = root;
+    std::wstring_view previous;
+    int id = new_items::first;
+    for (const auto& item : new_items::items) {
+        const std::wstring_view group(item.group);
+        if (group != previous) {
+            if (previous.empty() || group.empty() || item.starter)
+                AppendMenuW(root, MF_SEPARATOR, 0, nullptr);
+            section = root;
+            if (!group.empty()) {
+                section = CreatePopupMenu();
+                if (!section || !AppendMenuW(root, MF_POPUP, reinterpret_cast<UINT_PTR>(section), item.group)) {
+                    if (section) DestroyMenu(section);
+                    DestroyMenu(root);
+                    return nullptr;
+                }
+            }
+            previous = group;
+        }
+        AppendMenuW(section, MF_STRING, static_cast<UINT_PTR>(id++), item.label);
+    }
+    return root;
+}
+
+int CommandBar::showNewMenu()
+{
+    const auto menu = makeNewMenu();
+    return menu ? trackMenu(menu, 0) : 0;
+}
+
 void CommandBar::showSortMenu()
 {
     HMENU menu = CreatePopupMenu();
@@ -754,7 +802,7 @@ void CommandBar::measureMenuItem(MEASUREITEMSTRUCT& item) const
     GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &size);
     SelectObject(dc, oldFont);
     ReleaseDC(hwnd_, dc);
-    item.itemWidth = size.cx + m.padding * 6; // dot column, gap before the shortcut, right edge
+    item.itemWidth = size.cx + m.padding * (text.find(L'\t') == text.npos ? 6 : 9); // dot column, gap before the shortcut, right edge
     item.itemHeight = m.listRowHeight;
 }
 

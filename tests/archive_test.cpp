@@ -220,4 +220,48 @@ FC_TEST(ArchiveChangedDestinationIsPreserved)
     FC_CHECK(fs::file_size(target) == 21);
     for (const auto& entry : fs::directory_iterator(out)) FC_CHECK(entry.path() == target);
 }
+
+FC_TEST(ArchiveReplaceSevenAndCreateOne)
+{
+    Temp temp;
+    if (!temp.owned) { FC_CHECK(false); return; }
+    const auto src = temp.root / "src";
+    const auto out = temp.root / "project";
+    fs::create_directories(src);
+    fs::create_directories(out / "src");
+    for (int i = 0; i < 8; ++i) {
+        const auto leaf = std::to_string(i) + ".cpp";
+        std::ofstream(src / leaf, std::ios::binary) << "new" << i;
+        if (i < 7) std::ofstream(out / "src" / leaf, std::ios::binary) << "old" << i;
+    }
+    FileOp op;
+    op.kind = FileOpKind::Zip;
+    op.sources = {src.native()};
+    op.destination = (temp.root / "toolbar.zip").native();
+    OpJob pack;
+    if (!platform::runArchive(op, pack).ok()) { FC_CHECK(false); return; }
+    op.kind = FileOpKind::Extract;
+    op.sources = {op.destination};
+    op.destination = out.native();
+    for (size_t count : {7u, 8u}) {
+        OpJob extract;
+        int calls = 0;
+        extract.conflict = [&](const Path&, Collision type) {
+            ++calls;
+            FC_CHECK(type == Collision::Files);
+            FC_CHECK(extract.review && extract.review->size() == count);
+            return Choice{Decision::Replace, true};
+        };
+        const auto result = platform::runArchive(op, extract);
+        FC_CHECK(result.ok());
+        FC_CHECK(calls == 1 && extract.completed == 8 && extract.skipped == 0 && extract.replaced == count);
+        for (int i = 0; i < 8; ++i) {
+            const auto path = out / "src" / (std::to_string(i) + ".cpp");
+            std::ifstream file(path, std::ios::binary);
+            std::string contents;
+            file >> contents;
+            FC_CHECK(contents == "new" + std::to_string(i));
+        }
+    }
+}
 }

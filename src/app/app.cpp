@@ -1,5 +1,6 @@
 #include "app/app.hpp"
 #include "app/name_checks.hpp"
+#include "core/new_items.hpp"
 #include <algorithm>
 #include <fstream>
 #include <filesystem>
@@ -903,6 +904,7 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         commitCreate(folder, name, directory);
     };
     window_.fileList().onRenameEnded = [this] {
+        draftItem_ = 0;
         // After a commit, running_ is set and finishOperation() refreshes.
         if (std::exchange(renameDirty_, false) && !running_) {
             refreshFolder();
@@ -1001,7 +1003,12 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         using Command = ui::CommandBar::Command;
         int id = 0;
         switch (command) {
-        case Command::NewFolder: id = ui::kCommandNewFolder; break;
+        case Command::NewFolder: {
+            const auto folder = tabs_.active().currentPath();
+            const int choice = window_.commandBar().showNewMenu();
+            if (choice && folder == tabs_.active().currentPath()) createItem(choice);
+            return;
+        }
         case Command::Cut: id = ui::kCommandCut; break;
         case Command::Copy: id = ui::kCommandCopy; break;
         case Command::Paste: id = ui::kCommandPaste; break;
@@ -1589,9 +1596,9 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     const Path current = tabs_.active().currentPath();
     const auto selected = target ? window_.fileList().selectedEntries() : std::vector<FileEntry>{};
 
-    enum : int { kOpen = 1, kOpenTab, kCut, kCopy, kPaste, kRename, kDelete, kNewFolder, kProperties,
+    enum : int { kOpen = 1, kOpenTab, kCut, kCopy, kPaste, kRename, kDelete, kProperties,
                  kCopyPath, kOpenWith, kNotepad, kTerminal, kCode, kNewWindow, kPin, kZip,
-                 kShare, kMoreOptions, kUndo, kExtract, kNewText, kNewFile };
+                 kShare, kMoreOptions, kUndo, kExtract };
     HMENU menu = CreatePopupMenu();
     if (!menu) {
         return;
@@ -1629,11 +1636,9 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
         add(kMoreOptions, L"More options");
     } else {
         add(kPaste, L"Paste\tCtrl+V", !navigating_);
-        if (HMENU created = CreatePopupMenu()) {
-            AppendMenuW(created, MF_STRING, kNewFolder, L"Folder\tCtrl+Shift+N");
-            AppendMenuW(created, MF_STRING, kNewText, L"Text Document");
-            AppendMenuW(created, MF_STRING, kNewFile, L"File...");
-            AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(created), L"New"); // freed with menu
+        if (HMENU created = ui::CommandBar::makeNewMenu()) {
+            if (!AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(created), L"New"))
+                DestroyMenu(created);
         }
         if (!undo_.empty()) {
             add(kUndo,
@@ -1654,6 +1659,10 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     if (id == 0 || tabs_.active().currentPath() != current || window_.fileList().selectedPaths() != before) {
         return;
     }
+    if (!target && new_items::lookup(id)) {
+        createItem(id);
+        return;
+    }
     const Path path = target ? target->path : current;
     const auto start = [this](const Path& exe, const std::wstring& arguments) {
         if (!launch(window_.handle(), exe, arguments)) {
@@ -1669,9 +1678,6 @@ void App::showContextMenu(POINT screen, const FileEntry* entry)
     case kPaste: paste(); break;
     case kRename: renameSelection(); break;
     case kDelete: deleteSelection(); break;
-    case kNewFolder: newFolder(); break;
-    case kNewText: newFile(false); break;
-    case kNewFile: newFile(true); break;
     case kUndo: undoLast(); break;
     case kNotepad: start(systemFile(L"notepad.exe"), quoteArg(path)); break;
     case kCode: {
@@ -2192,12 +2198,28 @@ void App::newFolder()
     beginCreate(true, L"New folder");
 }
 
-void App::newFile(bool askName)
+void App::createItem(int id)
 {
-    beginCreate(false, askName ? L"New file" : L"New Text Document.txt");
+    const auto* item = new_items::lookup(id);
+    if (!item) return;
+    if (id == new_items::first) {
+        newFolder();
+        return;
+    }
+    if (item == &new_items::items[std::size(new_items::items) - 1]) {
+        if (running_ || navigating_ || window_.settingsVisible() || window_.fileList().isRenaming() ||
+            inBin(tabs_.active()) || inThisPc(tabs_.active())) return;
+        const auto folder = tabs_.active().currentPath();
+        auto name = ui::promptForText(window_.handle(), L"Custom file",
+            L"Enter a filename with its extension", L"", window_.theme());
+        draftItem_ = 0;
+        if (name) commitCreate(folder, *name, false);
+        return;
+    }
+    beginCreate(false, item->suggestion, id);
 }
 
-void App::beginCreate(bool directory, const std::wstring& initial)
+void App::beginCreate(bool directory, const std::wstring& initial, int item)
 {
     auto& list = window_.fileList();
     if (running_ || navigating_ || window_.settingsVisible() || list.isRenaming() ||
@@ -2230,14 +2252,22 @@ void App::beginCreate(bool directory, const std::wstring& initial)
             if (!used.contains(suggestion)) break;
         }
     }
-    if (list.beginCreate(folder, suggestion, directory)) return;
+    if (list.beginCreate(folder, suggestion, directory)) {
+        draftItem_ = item;
+        return;
+    }
     auto name = ui::promptForText(window_.handle(), directory ? L"New folder" : L"New file",
                                   directory ? L"Folder name:" : L"File name:", suggestion, window_.theme());
-    if (name) commitCreate(folder, *name, directory);
+    if (name) {
+        draftItem_ = item;
+        commitCreate(folder, *name, directory);
+    }
 }
 
-void App::commitCreate(const Path& folder, const std::wstring& name, bool directory)
+void App::commitCreate(const Path& folder, const std::wstring& entered, bool directory)
 {
+    const auto* item = new_items::lookup(std::exchange(draftItem_, 0));
+    const auto name = new_items::complete(item, entered);
     if (running_ || navigating_ || folder != tabs_.active().currentPath() ||
         isRecycleBin(folder) || isThisPc(folder)) return;
     if (const auto* why = names::problem(name)) {
@@ -2248,7 +2278,8 @@ void App::commitCreate(const Path& folder, const std::wstring& name, bool direct
     op.kind = directory ? FileOpKind::NewFolder : FileOpKind::NewFile;
     op.destination = folder;
     op.newName = name;
-    runOperation(std::move(op), directory ? L"Creating folder..." : L"Creating file...");
+    runOperation(std::move(op), directory ? L"Creating folder..." : L"Creating file...",
+                 false, item && !directory ? item->starter : nullptr);
 }
 
 void App::dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination)
@@ -2510,7 +2541,39 @@ void App::redoLast()
                                                               : L"Deleting...");
 }
 
-void App::runOperation(FileOp op, const wchar_t* text, bool preview)
+// Templates are immutable ASCII/UTF-8 literals. Write once on the operation
+// worker, using exclusive creation so a late collision never overwrites a file.
+static Result<void> writeStarter(const FileOp& op, OpJob& job, std::string_view bytes)
+{
+    const auto path = childPath(op.destination, op.newName);
+    Path native = path;
+    if (!native.starts_with(L"\\\\?\\")) {
+        if (native.starts_with(L"\\\\")) native = L"\\\\?\\UNC\\" + native.substr(2);
+        else if (native.size() > 2 && native[1] == L':' && native[2] == L'\\')
+            native = L"\\\\?\\" + native;
+    }
+    HANDLE out = CreateFileW(native.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (out == INVALID_HANDLE_VALUE)
+        return Fail(ErrorCode::IoError, L"Cannot create the starter file.", GetLastError());
+    DWORD written = 0;
+    const BOOL ok = WriteFile(out, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+    const DWORD error = ok ? ERROR_WRITE_FAULT : GetLastError();
+    const bool stopped = job.cancel.load();
+    if (!ok || written != bytes.size() || stopped) {
+        FILE_DISPOSITION_INFO remove{TRUE};
+        const BOOL cleaned = SetFileInformationByHandle(out, FileDispositionInfo, &remove, sizeof(remove));
+        CloseHandle(out);
+        if (!cleaned) return Fail(ErrorCode::IoError, L"Could not remove the incomplete file: " + path, error);
+        if (stopped) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+        return Fail(ErrorCode::IoError, L"Cannot write the starter file.", error);
+    }
+    CloseHandle(out);
+    job.created = path;
+    return Ok();
+}
+
+void App::runOperation(FileOp op, const wchar_t* text, bool preview, const char* starter)
 {
     if (closing_) return;
     auto& panel = window_.statusBar().transfers;
@@ -2553,7 +2616,7 @@ void App::runOperation(FileOp op, const wchar_t* text, bool preview)
         current->job.wake.wait(guard, [current] { return current->answered || current->job.cancel; });
         return current->job.cancel ? Choice{} : current->answer;
     };
-    worker_ = std::thread([run = running_.get(), hwnd] {
+    worker_ = std::thread([run = running_.get(), hwnd, starter] {
         run->job.result = checkNames(run->op, run->preview, run->skipped, pathLess, targetExists,
                                      [run] { return run->job.cancel.load(); });
         const bool naming = run->op.kind == FileOpKind::Rename || run->op.kind == FileOpKind::NewFile ||
@@ -2561,10 +2624,20 @@ void App::runOperation(FileOp op, const wchar_t* text, bool preview)
         if (naming && run->job.cancel) run->job.result = Fail(ErrorCode::Cancelled, L"Cancelled.");
         if (run->job.result.ok() && !run->preview) {
             run->submitted = true;
-            platform::FileOps::run(run->op, run->job, hwnd);
+            if (starter && run->op.kind == FileOpKind::NewFile)
+                run->job.result = writeStarter(run->op, run->job, starter);
+            else
+                platform::FileOps::run(run->op, run->job, hwnd);
         }
         PostMessageW(hwnd, WM_FC_JOB_DONE, 0, 0);
     });
+}
+
+static std::wstring extractSummary(const OpJob& job)
+{
+    return std::to_wstring(job.replaced) + L" replaced, " +
+           std::to_wstring(job.completed - job.replaced) + L" new, " +
+           std::to_wstring(job.skipped) + L" skipped";
 }
 
 void App::finishOperation()
@@ -2581,7 +2654,11 @@ void App::finishOperation()
             job.result.error().code == ErrorCode::Cancelled ? L"Cancelled" : L"Failed";
         if (!job.result.ok() && job.result.error().win32)
             state += L" (" + std::to_wstring(job.result.error().win32) + L")";
-        if (job.skipped) state += L" (" + std::to_wstring(job.skipped) + L" skipped)";
+        if (running_->op.kind == FileOpKind::Extract) {
+            state += L"  " + extractSummary(job);
+            if (!job.result.ok()) state += L"  " + job.result.error().message;
+            Log::info(L"Extract to " + running_->op.destination + L": " + state);
+        } else if (job.skipped) state += L" (" + std::to_wstring(job.skipped) + L" skipped)";
         if (!job.result.ok() && job.completed) state += L" (" + std::to_wstring(job.completed) + L" completed)";
         if (job.result.ok() && running_->op.kind == FileOpKind::Restore) state = L"Sent to Windows";
         window_.statusBar().transfers.finish(state + L"   " + running_->title);
@@ -2643,10 +2720,11 @@ void App::finishOperation()
             }
             return;
         }
-        if (result.ok() && kind == FileOpKind::Extract && finished->job.skipped) {
-            window_.notify(std::to_wstring(finished->job.completed) + L" extracted, " +
-                           std::to_wstring(finished->job.skipped) + L" skipped");
-        } else if (result.ok()) window_.notify(kind == FileOpKind::Zip ? L"ZIP created" : L"Extraction complete");
+        if (kind == FileOpKind::Extract) {
+            if (result.ok()) window_.notify(extractSummary(finished->job));
+            else if (result.error().code == ErrorCode::Cancelled)
+                window_.notify(L"Extraction cancelled. " + extractSummary(finished->job));
+        } else if (result.ok()) window_.notify(L"ZIP created");
         if (result.ok() && archive.openAfter && !navigating_ && loadId_ == finished->load)
             navigateTo(archive.destination);
         else if (!navigating_ && !searchActive_) refreshFolder();

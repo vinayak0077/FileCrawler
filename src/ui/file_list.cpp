@@ -1728,18 +1728,19 @@ void FileList::paintHeader(HWND header)
 
     const Metrics metrics = scaledMetrics(dpi_);
     const int line = metrics.focusRingWidth; // 1 px, scaled
-    fillRect(dc, client, theme_.surface);
+    fillRect(dc, client, theme_.bg);
     for (int i = 0; i < colCount_; ++i) {
         RECT item{};
         if (!Header_GetItemRect(header, i, &item)) {
             continue;
         }
         if (i == headerPressed_ || i == headerHot_) {
-            fillRect(dc, item, i == headerPressed_ ? theme_.selectionInactive : theme_.hover);
+            const COLORREF hover = i == headerPressed_ ? theme_.selectionInactive : theme_.hover;
+            fillRect(dc, item, blend(theme_.bg, hover, 50));
         }
         const RECT divider{item.right - line, item.top + metrics.padding, item.right,
                            item.bottom - metrics.padding};
-        fillRect(dc, divider, blend(theme_.surface, theme_.border, 70));
+        fillRect(dc, divider, blend(theme_.bg, theme_.border, 42));
 
         RECT text{item.left + (i == 0 ? scale(10) : metrics.padding), item.top,
                   item.right - metrics.padding, item.bottom};
@@ -1767,8 +1768,25 @@ void FileList::paintHeader(HWND header)
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
                       (right ? DT_RIGHT : DT_LEFT));
     }
-    const RECT bottom{client.left, client.bottom - line, client.right, client.bottom};
-    fillRect(dc, bottom, theme_.border);
+    // Anchor the fade to the viewport even if columns extend off screen.
+    RECT visible{};
+    GetClientRect(hwnd_, &visible);
+    MapWindowPoints(hwnd_, header, reinterpret_cast<POINT*>(&visible), 2);
+    const LONG left = (std::max)(client.left, visible.left);
+    const LONG right = (std::min)(client.right, visible.right);
+    const LONG fade = (std::min<LONG>)(scale(72), (right - left) / 3);
+    const LONG y = client.bottom - line;
+    fillRect(dc, {client.left, y, client.right, client.bottom}, theme_.bg);
+    if (right > left) {
+        const COLORREF ink = blend(theme_.bg, theme_.border, 82);
+        fillRect(dc, {left + fade, y, right - fade, client.bottom}, ink);
+        for (LONG i = 0; i < fade; ++i) {
+            const int t = static_cast<int>(100 * i / fade);
+            const auto color = blend(theme_.bg, ink, t * t * (300 - 2 * t) / 10000);
+            fillRect(dc, {left + i, y, left + i + 1, client.bottom}, color);
+            fillRect(dc, {right - i - 1, y, right - i, client.bottom}, color);
+        }
+    }
 
     BitBlt(screen, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
     RestoreDC(dc, saved);
@@ -2306,6 +2324,9 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
     case WM_HSCROLL: {
         // Scrolling moves rows under a still cursor.
         const LRESULT scrolled = DefSubclassProc(hwnd, message, wParam, lParam);
+        if (message == WM_HSCROLL) {
+            if (HWND header = ListView_GetHeader(hwnd)) InvalidateRect(header, nullptr, FALSE);
+        }
         self->updateHotRow();
         self->positionEdit();
         return scrolled;

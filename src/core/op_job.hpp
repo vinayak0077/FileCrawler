@@ -26,7 +26,7 @@ struct OpJob {
     std::condition_variable wake;
     Path current;
     uint64_t bytes = 0, total = 0;
-    size_t skipped = 0, completed = 0;
+    size_t skipped = 0, completed = 0, replaced = 0;
     unsigned long failure = 0;
     std::function<Choice(const Path&, Collision)> conflict;
 

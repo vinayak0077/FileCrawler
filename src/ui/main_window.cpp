@@ -337,6 +337,8 @@ void MainWindow::applyWindowChrome(const Theme& theme)
     theme_ = theme;
     notification_.setTheme(theme);
     Theme navTheme = theme;
+    navTheme.text = blend(theme.textMuted, theme.text, 24);
+    navTheme.accent = theme.text;
     navTheme.bg = theme.surface; // the nav buttons sit on the address row, which is surface
     sidebarButton_.setTheme(navTheme);
     backButton_.setTheme(navTheme);
@@ -634,34 +636,10 @@ void MainWindow::paintBackground(HDC dc)
         fill(RECT{row->left, row->bottom, row->right, row->bottom + line}, theme_.border);
     }
     const RECT& status = layout_.statusBarRect;
-    const RECT& side = layout_.sidebarRect;
     fill(RECT{status.left, status.top - line, status.right, status.top}, theme_.border);
     const RECT& body = layout_.listRect;
     if (!compact_) {
         fill(RECT{body.left - line, body.top, body.left, body.bottom}, theme_.border);
-    } else if (!settingsVisible_ && body.left > side.right && body.bottom > body.top) {
-        // Soften the header's exposed left edge into the gutter. Read the actual
-        // header bounds, so icon views and hidden columns leave no painted stub.
-        const RECT gutter{side.right, body.top, body.left, body.bottom};
-        if (RectVisible(dc, &gutter)) {
-            const HWND list = fileList_.handle();
-            const HWND header = list ? ListView_GetHeader(list) : nullptr;
-            RECT bounds{};
-            if (header && IsWindowVisible(header) && GetWindowRect(header, &bounds)) {
-                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&bounds), 2);
-                const LONG top = std::max(body.top, bounds.top);
-                const LONG bottom = std::min(body.bottom, bounds.bottom);
-                const LONG width = body.left - side.right;
-                if (bottom > top + line) {
-                    for (LONG offset = 0; offset < width; ++offset) {
-                        const LONG x = side.right + offset;
-                        const int weight = static_cast<int>(100 * offset / width);
-                        fill(RECT{x, top, x + 1, bottom - line}, blend(theme_.bg, theme_.surface, weight));
-                        fill(RECT{x, bottom - line, x + 1, bottom}, blend(theme_.bg, theme_.border, weight));
-                    }
-                }
-            }
-        }
     }
     if (previewVisible_ && !settingsVisible_) {
         const RECT& preview = layout_.previewRect;

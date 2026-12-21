@@ -44,6 +44,8 @@ public:
 
     void setCrawlerBusy(bool busy); // the logo turns teal while Project Crawler runs
 
+    static HMENU makeNewMenu();
+    int showNewMenu();
     int showMenu(HMENU menu, POINT screen); // themed popup; destroys the menu, returns the chosen id
 
     // Items use ids base+1..base+6; pass (id - base) to the matching apply call.

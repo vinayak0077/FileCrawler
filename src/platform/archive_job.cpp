@@ -102,10 +102,10 @@ class File {
     int fd_ = -1;
     bool partial_ = false;
 public:
-    File(const fs::path& path, bool output)
+    File(const fs::path& path, bool output, bool staging = false)
     {
         HANDLE h = CreateFileW(path.c_str(), output ? GENERIC_WRITE | DELETE : GENERIC_READ,
-            output ? 0 : FILE_SHARE_READ, nullptr, output ? CREATE_NEW : OPEN_EXISTING,
+            output ? (staging ? FILE_SHARE_DELETE : 0) : FILE_SHARE_READ, nullptr, output ? CREATE_NEW : OPEN_EXISTING,
             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             const DWORD code = GetLastError();
@@ -148,25 +148,47 @@ public:
         if (!GetFileSizeEx(get(), &n)) fail(L"Cannot read file size.", GetLastError());
         return n.QuadPart;
     }
-    void publish(const fs::path& target, const conflicts::Snapshot& expected, OpJob& job)
+    void publish(const fs::path& staged, const fs::path& target,
+                 const conflicts::Snapshot& expected, OpJob& job)
     {
-        // Keep the staging file exclusively open through the same-directory rename.
-        // If any step fails the destructor removes only the incomplete staging file.
-        if (!FlushFileBuffers(get())) fail(L"Cannot finish the replacement.", GetLastError());
-        const auto bytes = target.native().size() * sizeof(wchar_t);
-        const auto capacity = sizeof(FILE_RENAME_INFO) + bytes;
-        auto storage = std::make_unique<unsigned char[]>(capacity);
-        auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
-        rename->ReplaceIfExists = TRUE;
-        rename->RootDirectory = nullptr;
-        rename->FileNameLength = static_cast<DWORD>(bytes);
-        std::memcpy(rename->FileName, target.c_str(), bytes);
+        if (!FlushFileBuffers(get())) fail(L"Cannot flush " + target.native(), GetLastError());
         check(job);
+        BY_HANDLE_FILE_INFORMATION identity{};
+        if (!GetFileInformationByHandle(get(), &identity))
+            fail(L"Cannot inspect staged data for " + target.native(), GetLastError());
         if (!conflicts::unchanged(target.native(), expected))
-            fail(L"The existing file changed. Review it again: " + target.filename().native());
-        if (!SetFileInformationByHandle(get(), FileRenameInfo, rename, static_cast<DWORD>(capacity)))
-            fail(L"Cannot replace " + target.filename().native(), GetLastError());
+            fail(L"Destination changed after review: " + target.native());
+        // Same directory only. No copy fallback and no delete-before-replace.
+        // Keep the handle for cleanup if the move is refused.
+        if (!MoveFileExW(staged.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD code = GetLastError();
+            // Some filesystems reject a path rename of an open file. Retry by
+            // handle, without closing or reopening the temporary file by name.
+            if (code != ERROR_SHARING_VIOLATION && code != ERROR_ACCESS_DENIED)
+                fail(L"Cannot replace " + target.native(), code);
+            const auto bytes = target.native().size() * sizeof(wchar_t);
+            const auto capacity = sizeof(FILE_RENAME_INFO) + bytes;
+            auto storage = std::make_unique<unsigned char[]>(capacity);
+            auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.get());
+            info->ReplaceIfExists = TRUE;
+            info->RootDirectory = nullptr;
+            info->FileNameLength = static_cast<DWORD>(bytes);
+            std::memcpy(info->FileName, target.c_str(), bytes);
+            check(job);
+            if (!conflicts::unchanged(target.native(), expected))
+                fail(L"Destination changed after review: " + target.native());
+            if (!SetFileInformationByHandle(get(), FileRenameInfo, info, static_cast<DWORD>(capacity))) {
+                const DWORD error = GetLastError();
+                fail(L"Cannot replace " + target.native() + L". Check whether it is open or read-only.", error);
+            }
+        }
         partial_ = false;
+        handle_.reset();
+        conflicts::Snapshot installed;
+        if (!conflicts::snapshot(target.native(), installed) ||
+            installed.volume != identity.dwVolumeSerialNumber ||
+            installed.index != conflicts::pair64(identity.nFileIndexHigh, identity.nFileIndexLow))
+            fail(L"Cannot confirm replacement at " + target.native());
     }
     void commit()
     {
@@ -267,6 +289,43 @@ void pack(const FileOp& op, OpJob& job)
     check(job);
     output.commit();
     job.created = op.destination;
+}
+
+// Verify replaced content independently after publication. One shared 64 KiB
+// buffer, no second decompression and no per-file data retained between entries.
+constexpr auto crcTable = [] {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t v = i;
+        for (int bit = 0; bit < 8; ++bit) v = (v >> 1) ^ ((v & 1u) ? 0xedb88320u : 0u);
+        table[i] = v;
+    }
+    return table;
+}();
+
+uint32_t updateCrc(uint32_t crc, const char* data, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+        crc = crcTable[(crc ^ static_cast<unsigned char>(data[i])) & 255u] ^ (crc >> 8);
+    return crc;
+}
+
+void verifyInstalled(const fs::path& path, uint64_t length, uint32_t expected, Buffer& buffer, OpJob& job)
+{
+    File installed(path, false);
+    if (installed.size() != length) fail(L"Replacement size mismatch: " + path.native());
+    uint32_t crc = 0xffffffffu;
+    while (length) {
+        check(job);
+        const DWORD amount = static_cast<DWORD>((std::min<uint64_t>)(length, buffer.size()));
+        DWORD got = 0;
+        if (!ReadFile(installed.get(), buffer.data(), amount, &got, nullptr))
+            fail(L"Cannot verify " + path.native(), GetLastError());
+        if (!got) fail(L"Replacement is truncated: " + path.native());
+        crc = updateCrc(crc, buffer.data(), got);
+        length -= got;
+    }
+    if (crc != expected) fail(L"Replacement contents do not match the ZIP: " + path.native());
 }
 
 uint64_t archiveTime(archive_entry* entry)
@@ -393,7 +452,8 @@ void unpack(const FileOp& op, OpJob& job)
                     L"-" + std::to_wstring(stamp.QuadPart) + L".tmp");
                 require(outputPath.native().size() < 32760, L"The replacement path is too long.");
             }
-            File output(outputPath, true);
+            File output(outputPath, true, replace);
+            uint32_t crc = 0xffffffffu;
             uint64_t bytes = 0;
             for (;;) {
                 check(job);
@@ -403,6 +463,7 @@ void unpack(const FileOp& op, OpJob& job)
                 DWORD written{};
                 if (!WriteFile(output.get(), buffer.data(), static_cast<DWORD>(n), &written, nullptr) ||
                     written != static_cast<DWORD>(n)) fail(L"Cannot write " + name, GetLastError());
+                if (replace) crc = updateCrc(crc, buffer.data(), static_cast<size_t>(n));
                 bytes += n;
                 job.advance(done += n, total);
             }
@@ -412,8 +473,11 @@ void unpack(const FileOp& op, OpJob& job)
                 FILETIME ft{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
                 SetFileTime(output.get(), nullptr, nullptr, &ft);
             }
-            if (replace) output.publish(path, found->second.snapshot, job);
-            else output.commit();
+            if (replace) {
+                output.publish(outputPath, path, found->second.snapshot, job);
+                verifyInstalled(path, size, crc, buffer, job);
+                ++job.replaced;
+            } else output.commit();
             ++job.completed;
         }
         require(rc == ARCHIVE_EOF && archive_read_close(r) == ARCHIVE_OK, L"Invalid or corrupt ZIP.");
@@ -427,6 +491,9 @@ void unpack(const FileOp& op, OpJob& job)
         }
     }
     check(job);
+    if (action == Decision::Replace && (job.replaced != matches.size() || job.skipped))
+        fail(L"Replace all did not finish. Verified " + std::to_wstring(job.replaced) + L" of " +
+             std::to_wstring(matches.size()) + L" replacements.");
     Chain root(dest, true);
     job.created = op.destination;
 }
