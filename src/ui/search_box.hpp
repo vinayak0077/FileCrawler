@@ -24,6 +24,9 @@ public:
     void setDpi(int dpi);
     std::wstring text() const;
     void clear();
+    void stopTimer();
+    std::function<void()> onChanged;
+    std::function<void(std::wstring)> onLive;
 
     std::function<void(std::wstring)> onSearch;   // Enter pressed, text not empty
     std::function<void()> onCancel;               // Escape pressed (text is cleared first)
@@ -49,6 +52,11 @@ private:
     HBRUSH brush_ = nullptr;
     RECT searchRect_{};
     RECT closeRect_{};
+    void changed();
+    UINT_PTR timer_ = 0;
+    UINT_PTR sequence_ = 0;
+    bool composing_ = false;
+    bool clearing_ = false;
     bool hot_ = false;
     bool pressed_ = false;
     bool tracking_ = false;

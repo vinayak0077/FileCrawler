@@ -10,8 +10,8 @@ namespace fc {
 // ref (u64), parentRef (u64), attributes (u32), name length in wchar_t (u32), name chars.
 class MftCache {
 public:
-    static Result<void> save(const MftIndex& index, Path file);
-    static Result<MftIndex> load(Path file);
+    static Result<void> save(const MftIndex& index, Path file, const std::atomic_bool* stop = nullptr);
+    static Result<MftIndex> load(Path file, const std::atomic_bool* cancel = nullptr);
 };
 
 }  // namespace fc

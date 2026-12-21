@@ -1,3 +1,4 @@
+#include <cwctype>
 #include "ui/command_bar.hpp"
 #include "ui/icon_pack.hpp"
 
@@ -71,7 +72,7 @@ void makeOwnerDraw(HMENU menu, auto& texts)
 {
     const int count = GetMenuItemCount(menu);
     for (int i = 0; i < count; ++i) {
-        wchar_t text[64]{};
+        wchar_t text[512]{};
         GetMenuStringW(menu, i, text, static_cast<int>(std::size(text)), MF_BYPOSITION);
         texts.emplace_back(text);
 
@@ -279,6 +280,22 @@ LRESULT CommandBar::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             paintMenuFrame(reinterpret_cast<HWND>(lParam));
         }
         return 0;
+    case WM_MENUCHAR: {
+        const auto menu = reinterpret_cast<HMENU>(lParam);
+        const int count = GetMenuItemCount(menu);
+        int match = -1, matches = 0;
+        for (int i = 0; i < count; ++i) {
+            MENUITEMINFOW info{sizeof(info)};
+            info.fMask = MIIM_DATA | MIIM_STATE | MIIM_FTYPE;
+            if (!GetMenuItemInfoW(menu, i, TRUE, &info) || info.dwItemData >= menuText_.size() ||
+                (info.fState & MFS_DISABLED) || (info.fType & MFT_SEPARATOR)) continue;
+            const auto& text = menuText_[info.dwItemData];
+            if (text.empty() || std::towupper(text[0]) != std::towupper(LOWORD(wParam))) continue;
+            if (match < 0) match = i;
+            ++matches;
+        }
+        return MAKELRESULT(match, matches == 1 ? MNC_EXECUTE : matches ? MNC_SELECT : MNC_IGNORE);
+    }
     case WM_MEASUREITEM:
         measureMenuItem(*reinterpret_cast<MEASUREITEMSTRUCT*>(lParam));
         return TRUE;
@@ -707,7 +724,13 @@ int CommandBar::showMenu(HMENU menu, POINT at)
     menuInfo.hbrBack = background;
     SetMenuInfo(menu, &menuInfo);
 
-    const int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NOANIMATION, at.x, at.y, 0, hwnd_, nullptr);
+    MONITORINFO mi{sizeof(mi)};
+    if (GetMonitorInfoW(MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST), &mi)) {
+        at.x = std::clamp(at.x, mi.rcWork.left, mi.rcWork.right - 1);
+        at.y = std::clamp(at.y, mi.rcWork.top, mi.rcWork.bottom - 1);
+    }
+    const int id = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_WORKAREA | TPM_NOANIMATION,
+                                    at.x, at.y, hwnd_, nullptr);
     DestroyMenu(menu);
     DeleteObject(background);
     return id;

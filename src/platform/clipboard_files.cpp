@@ -97,10 +97,10 @@ bool getClipboardFiles(HWND owner, std::vector<Path>& paths, bool& cut)
     return !paths.empty();
 }
 
-void clearClipboardFiles(HWND owner)
+void clearClipboardFiles(HWND owner, DWORD expectedSequence)
 {
     if (IsClipboardFormatAvailable(CF_HDROP) && OpenClipboard(owner)) {
-        EmptyClipboard();
+        if (!expectedSequence || GetClipboardSequenceNumber() == expectedSequence) EmptyClipboard();
         CloseClipboard();
     }
 }

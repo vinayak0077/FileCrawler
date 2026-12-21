@@ -1,6 +1,11 @@
 #pragma once
 
 #include <windows.h>
+#include <condition_variable>
+#include <mutex>
+#include <optional>
+#include <thread>
+#include "core/thumbnail_cache.hpp"
 
 #include "core/file_entry.hpp"
 #include "core/path.hpp"
@@ -30,8 +35,17 @@ private:
 
     static LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
     void refresh();
-    bool loadImage(const Path& path);
-    bool loadText(const Path& path);
+    struct Work { Path path; bool image; size_t generation; HWND target; };
+    struct Preview { ThumbnailImage image; std::wstring text; };
+    void run(std::stop_token stop);
+    void display();
+    static bool loadText(const Path& path, std::wstring& text);
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    size_t generation_ = 0;
+    std::optional<Work> pending_;
+    std::optional<Preview> ready_;
+    std::jthread worker_;
     bool loadHandler();
     void unloadHandler();
     void onSettled();

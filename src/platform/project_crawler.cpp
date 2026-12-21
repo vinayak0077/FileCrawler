@@ -11,12 +11,13 @@ constexpr DWORD kTimeoutMs = 5 * 60 * 1000;
 
 Path exeFolder()
 {
-    wchar_t path[MAX_PATH]{};
-    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (length == 0 || length >= MAX_PATH) {
+    std::wstring path(32768, 0);
+    const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size()) {
         return {};
     }
-    const Path full(path);
+    path.resize(length);
+    const Path& full = path;
     return full.substr(0, full.find_last_of(L'\\'));
 }
 
@@ -41,6 +42,10 @@ ProjectMap buildProjectMap(const Path& folder, bool keepInFolder)
 {
     ProjectMap map;
     const Path home = exeFolder();
+    if (home.empty()) {
+        map.error = L"Cannot locate the application folder.";
+        return map;
+    }
     const Path script = home + L"\\project_crawler.py";
     if (GetFileAttributesW(script.c_str()) == INVALID_FILE_ATTRIBUTES) {
         map.error = L"Cannot find " + script;
@@ -76,14 +81,16 @@ ProjectMap buildProjectMap(const Path& folder, bool keepInFolder)
         map.error = L"Cannot start Python. Install it and add it to PATH.";
         return map;
     }
+    struct Child {
+        PROCESS_INFORMATION& info;
+        ~Child() { CloseHandle(info.hThread); CloseHandle(info.hProcess); }
+    } child{process};
     const bool finished = WaitForSingleObject(process.hProcess, kTimeoutMs) == WAIT_OBJECT_0;
     if (!finished) {
         TerminateProcess(process.hProcess, 1);
     }
     DWORD exitCode = 1;
     GetExitCodeProcess(process.hProcess, &exitCode);
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
     if (!finished || exitCode != 0) {
         map.error = finished ? L"Project Crawler failed (exit code " + std::to_wstring(exitCode) + L")."
                              : L"Project Crawler took over 5 minutes and was stopped.";

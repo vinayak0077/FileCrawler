@@ -12,9 +12,11 @@
 #include <cwctype>
 #include <iterator>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "core/log.hpp"
+#include "core/item_name.hpp"
 #include "ui/icon_pack.hpp"
 #include "platform/drag_source.hpp"
 #include "platform/image_size.hpp"
@@ -613,6 +615,11 @@ void FileList::setBounds(const RECT& bounds)
 void FileList::setTheme(const Theme& theme)
 {
     theme_ = theme;
+    if (edit_) {
+        DeleteObject(editBrush_);
+        editBrush_ = CreateSolidBrush(theme.bg);
+        InvalidateRect(edit_, nullptr, TRUE);
+    }
     if (hwnd_ != nullptr) {
         SetWindowTheme(hwnd_, theme_.isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
         theme_.applyToListView(hwnd_);
@@ -620,8 +627,37 @@ void FileList::setTheme(const Theme& theme)
     }
 }
 
+void FileList::setSearchResults(const Listing& listing)
+{
+    // Different folders can contain the same leaf. Preserve selections by full path.
+    auto selected = selectedPaths();
+    const int top = topIndex();
+    const int focused = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED);
+    const Path focus = focused >= 0 && static_cast<size_t>(focused) < entries_.size()
+        ? entries_[static_cast<size_t>(focused)].path : Path{};
+    setListing(listing);
+    if (top > 0) restoreView(top, {});
+    if (selected.empty() && focus.empty()) return;
+    std::unordered_set<Path> paths(selected.begin(), selected.end());
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        const auto& path = entries_[i].path;
+        if (path.empty()) continue;
+        UINT state = paths.contains(path) ? LVIS_SELECTED : 0;
+        if (path == focus) {
+            state |= LVIS_FOCUSED;
+            ListView_SetSelectionMark(hwnd_, static_cast<int>(i));
+        }
+        if (state) ListView_SetItemState(hwnd_, static_cast<int>(i), state, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+}
+
 void FileList::setListing(const Listing& listing)
 {
+    KillTimer(hwnd_, kRenameTimer);
+    slowRow_ = -1;
+    worker_.reset();
+    thumbFirst_ = -1;
+    if (listing.folder != folder_) cancelEdit();
     const bool wasBin = isRecycleBin(folder_);
     loadState_ = LoadState::Idle; // new rows replace whatever was pending
     entries_ = listing.entries;
@@ -707,10 +743,8 @@ void FileList::setLoadState(LoadState state)
     const bool wasIdle = loadState_ == LoadState::Idle;
     const bool wasMessage = loadState_ == LoadState::Loading;
     loadState_ = state;
-    if (state == LoadState::Loading) {
-        endRename(false, false);
-    }
     if (state != LoadState::Idle) {
+        cancelEdit();
         setDropRow(-1);
     }
     if (wasMessage || state == LoadState::Loading) {
@@ -756,6 +790,13 @@ std::vector<Path> FileList::selectedPaths() const
     return paths;
 }
 
+std::vector<FileEntry> FileList::selectedEntries() const
+{
+    std::vector<FileEntry> selected;
+    for (int row : selectedIndices()) selected.push_back(entries_[static_cast<size_t>(row)]);
+    return selected;
+}
+
 std::wstring FileList::selectedName() const
 {
     int index = ListView_GetNextItem(hwnd_, -1, LVNI_FOCUSED | LVNI_SELECTED);
@@ -764,6 +805,14 @@ std::wstring FileList::selectedName() const
     }
     return index >= 0 && static_cast<size_t>(index) < entries_.size() && !isHeader(index)
         ? entries_[static_cast<size_t>(index)].name : std::wstring();
+}
+
+int FileList::topIndex() const
+{
+    if (mode_ == ViewMode::Details || mode_ == ViewMode::List)
+        return static_cast<int>(ListView_GetTopIndex(hwnd_));
+    const int first = ListView_GetNextItem(hwnd_, -1, LVNI_VISIBLEONLY);
+    return std::max(0, first);
 }
 
 void FileList::restoreView(int topIndex, std::wstring_view selectedName)
@@ -780,26 +829,14 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
         // Scrolling shifts the old folder's pixels, so skip it when already on the wanted row (usually row 0).
         // Going to the end first makes the second call put topIndex on the first visible row.
         // Not needed when every row fits on one page, because nothing can scroll.
-        if (mode_ != ViewMode::Details) {
-            ListView_EnsureVisible(hwnd_, 0, FALSE); // scroll position is only restored in Details
-        } else if (ListView_GetTopIndex(hwnd_) != std::clamp(topIndex, 0, count - 1)) {
-            if (count > ListView_GetCountPerPage(hwnd_)) {
+        if (this->topIndex() != std::clamp(topIndex, 0, count - 1)) {
+            if (mode_ != ViewMode::Details || count > ListView_GetCountPerPage(hwnd_)) {
                 ListView_EnsureVisible(hwnd_, count - 1, FALSE);
             }
             ListView_EnsureVisible(hwnd_, std::clamp(topIndex, 0, count - 1), FALSE);
         }
 
         std::wstring name(selectedName);
-        if (!renamedFrom_.empty()) { // just renamed here: follow the file to its new name
-            const auto renamed = std::find_if(entries_.begin(), entries_.end(), [&](const FileEntry& e) {
-                return _wcsicmp(e.name.c_str(), renamedTo_.c_str()) == 0;
-            });
-            if (renamed != entries_.end() && _wcsicmp(name.c_str(), renamedFrom_.c_str()) == 0) {
-                name = renamedTo_;
-            }
-            renamedFrom_.clear();
-            renamedTo_.clear();
-        }
         for (int i = 0; i < count && !name.empty(); ++i) {
             if (!isHeader(i) && _wcsicmp(entries_[static_cast<size_t>(i)].name.c_str(), name.c_str()) == 0) {
                 ListView_SetItemState(hwnd_, i, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
@@ -847,6 +884,19 @@ bool FileList::nameRect(int row, RECT& text) const
 
 bool FileList::editBox(int row, RECT& box) const
 {
+    if (row == -1) {
+        RECT client{}, header{};
+        if (!GetClientRect(hwnd_, &client)) return false;
+        HWND columns = ListView_GetHeader(hwnd_);
+        if (columns && IsWindowVisible(columns)) {
+            GetWindowRect(columns, &header);
+            MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&header), 2);
+        }
+        const int top = header.bottom + scale(6);
+        box = {scale(8), top, std::min<int>(client.right - scale(8), scale(360)),
+               top + editLine_ + scale(10)};
+        return box.right - box.left >= scale(80) && box.bottom <= client.bottom;
+    }
     RECT text{};
     if (!nameRect(row, text)) {
         return false;
@@ -907,22 +957,41 @@ bool FileList::beginRename()
     if (row < 0 || static_cast<size_t>(row) >= entries_.size() || isHeader(row)) {
         return false;
     }
-    const FileEntry& entry = entries_[static_cast<size_t>(row)];
     ListView_EnsureVisible(hwnd_, row, FALSE);
+    return beginEdit(row, entries_[static_cast<size_t>(row)]);
+}
 
+bool FileList::beginCreate(const Path& folder, const std::wstring& initial, bool directory)
+{
+    if (!hwnd_ || edit_ || loadState_ != LoadState::Idle || folder != folder_ ||
+        isRecycleBin(folder) || isThisPc(folder) || !onCreate) return false;
+    FileEntry draft;
+    draft.name = initial;
+    draft.path = folder;
+    draft.isDirectory = directory;
+    return beginEdit(-1, draft);
+}
+
+bool FileList::beginEdit(int row, const FileEntry& entry)
+{
+    if (canEdit && !canEdit()) return false;
+    KillTimer(hwnd_, kRenameTimer);
+    slowRow_ = -1;
     const HDC dc = GetDC(hwnd_);
+    if (!dc) return false;
     const HGDIOBJ old = SelectObject(dc, uiFont_);
     TEXTMETRICW metric{};
-    GetTextMetricsW(dc, &metric);
+    const BOOL measured = GetTextMetricsW(dc, &metric);
     SelectObject(dc, old);
     ReleaseDC(hwnd_, dc);
+    if (!measured) return false;
     editLine_ = metric.tmHeight;
 
     RECT box{};
     if (!editBox(row, box)) {
         return false;
     }
-    const bool multiline = mode_ <= ViewMode::Medium;
+    const bool multiline = row >= 0 && mode_ <= ViewMode::Medium;
     const DWORD style = WS_CHILD | WS_VISIBLE | WS_BORDER |
         (multiline ? ES_MULTILINE | ES_AUTOVSCROLL | ES_CENTER : ES_AUTOHSCROLL | ES_LEFT);
     edit_ = CreateWindowExW(0, L"EDIT", entry.name.c_str(), style, box.left, box.top, box.right - box.left,
@@ -931,18 +1000,25 @@ bool FileList::beginRename()
     if (edit_ == nullptr) {
         return false;
     }
+    creating_ = row < 0;
+    editDirectory_ = entry.isDirectory;
     editRow_ = row;
     editPath_ = entry.path;
     editOld_ = entry.name;
     editBrush_ = CreateSolidBrush(theme_.bg);
     SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), FALSE);
-    SendMessageW(edit_, EM_LIMITTEXT, 255, 0);
-    SetWindowSubclass(edit_, &FileList::editProc, 3, reinterpret_cast<DWORD_PTR>(this));
-    // Files: select the name without its extension. A leading dot (".gitignore") is not an extension.
-    const size_t dot = entry.name.find_last_of(L'.');
-    const bool stem = !entry.isDirectory && dot != std::wstring::npos && dot > 0;
-    SendMessageW(edit_, EM_SETSEL, 0, stem ? static_cast<LPARAM>(dot) : -1);
+    // Permit a too-long paste to reach validation instead of silently truncating it.
+    SendMessageW(edit_, EM_LIMITTEXT, 32767, 0);
+    if (!editBrush_ || !SetWindowSubclass(edit_, &FileList::editProc, 3, reinterpret_cast<DWORD_PTR>(this))) {
+        endRename(false, false);
+        return false;
+    }
     SetFocus(edit_);
+    if (!edit_ || GetFocus() != edit_) {
+        cancelEdit();
+        return false;
+    }
+    SendMessageW(edit_, EM_SETSEL, 0, static_cast<LPARAM>(names::stemLength(entry.name, entry.isDirectory)));
     return true;
 }
 
@@ -952,19 +1028,25 @@ void FileList::endRename(bool commit, bool restoreFocus)
         return;
     }
     const HWND edit = std::exchange(edit_, nullptr); // also stops re-entry from WM_KILLFOCUS
-    std::wstring name(static_cast<size_t>(GetWindowTextLengthW(edit)), L'\0');
-    GetWindowTextW(edit, name.data(), static_cast<int>(name.size()) + 1);
+    const bool create = std::exchange(creating_, false);
+    const bool directory = editDirectory_;
+    const Path path = std::move(editPath_);
+    const auto original = std::move(editOld_);
+    std::wstring name;
+    if (commit) {
+        const int length = GetWindowTextLengthW(edit);
+        name.resize(static_cast<size_t>(length) + 1);
+        commit = GetWindowTextW(edit, name.data(), length + 1) == length;
+        name.resize(length);
+    }
     DestroyWindow(edit);
     DeleteObject(editBrush_);
     editBrush_ = nullptr;
-    if (restoreFocus) {
-        SetFocus(hwnd_);
-    }
-    const Path path = std::move(editPath_);
-    if (commit && !name.empty() && name != editOld_ && onRename) {
-        renamedFrom_ = editOld_;
-        renamedTo_ = name;
-        onRename(path, name); // may show an error box; the edit is already gone
+    if (restoreFocus) SetFocus(hwnd_);
+    if (commit && create && onCreate) {
+        onCreate(path, name, directory);
+    } else if (commit && !create && name != original && onRename) {
+        onRename(path, name);
     }
     if (onRenameEnded) {
         onRenameEnded();
@@ -977,6 +1059,14 @@ void FileList::positionEdit()
         return;
     }
     // A refresh can move or remove the row; find the file again by path.
+    if (creating_) {
+        RECT draft{};
+        if (editPath_ != folder_) cancelEdit();
+        else if (editBox(-1, draft))
+            SetWindowPos(edit_, HWND_TOP, draft.left, draft.top, draft.right - draft.left,
+                         draft.bottom - draft.top, SWP_NOACTIVATE);
+        return;
+    }
     if (editRow_ < 0 || static_cast<size_t>(editRow_) >= entries_.size() ||
         entries_[static_cast<size_t>(editRow_)].path != editPath_) {
         editRow_ = -1;
@@ -989,7 +1079,7 @@ void FileList::positionEdit()
     }
     RECT box{};
     if (editRow_ < 0 || !editBox(editRow_, box)) {
-        endRename(false, false); // the file is gone
+        endRename(false, GetFocus() == edit_); // the file is gone
         return;
     }
     SetWindowPos(edit_, nullptr, box.left, box.top, box.right - box.left, box.bottom - box.top,
@@ -1021,6 +1111,9 @@ bool FileList::handleRenameMessage(UINT message, WPARAM wParam, LPARAM lParam, L
     case WM_RBUTTONDOWN:
     case WM_MBUTTONDOWN:
     case WM_KEYDOWN:
+    case WM_KILLFOCUS:
+    case WM_CANCELMODE:
+        slowRow_ = -1;
         KillTimer(hwnd_, kRenameTimer);
         return false;
     case WM_TIMER:
@@ -1028,7 +1121,7 @@ bool FileList::handleRenameMessage(UINT message, WPARAM wParam, LPARAM lParam, L
             return false;
         }
         KillTimer(hwnd_, kRenameTimer);
-        if (slowRow_ >= 0 && selectedCount() == 1 && ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED) == slowRow_) {
+        if (slowRow_ >= 0 && GetFocus() == hwnd_ && selectedCount() == 1 && ListView_GetNextItem(hwnd_, -1, LVNI_SELECTED) == slowRow_) {
             beginRename();
         }
         slowRow_ = -1;
@@ -1058,13 +1151,20 @@ LRESULT CALLBACK FileList::editProc(HWND hwnd, UINT message, WPARAM wParam, LPAR
         }
         break;
     case WM_CHAR:
+        if (wParam == 1) {
+            SendMessageW(hwnd, EM_SETSEL, 0, -1);
+            return 0;
+        }
         if (wParam == L'\r' || wParam == 0x1b) {
             return 0; // no beep, and no newline in the multi-line box
         }
         break;
     case WM_KILLFOCUS:
         if (self->edit_ == hwnd) {
-            self->endRename(true, false); // clicking away commits, as in Explorer
+            // Click-away commits a rename only inside this window. Drafts require Enter.
+            const HWND next = reinterpret_cast<HWND>(wParam);
+            const bool local = next && GetAncestor(next, GA_ROOT) == GetAncestor(hwnd, GA_ROOT);
+            self->endRename(local && !self->creating_, false);
             return 0;
         }
         break;
@@ -1088,12 +1188,20 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
     case NM_DBLCLK:
         activateAt(reinterpret_cast<NMITEMACTIVATE*>(header)->ptAction);
         return true;
+    case NM_CLICK:
+        // Some common-control versions consume the button-up in their tracking loop.
+        if (slowRow_ >= 0 && reinterpret_cast<NMITEMACTIVATE*>(header)->iItem == slowRow_)
+            SetTimer(hwnd_, kRenameTimer, GetDoubleClickTime(), nullptr);
+        return false;
     case LVN_BEGINDRAG:
+        slowRow_ = -1;
+        KillTimer(hwnd_, kRenameTimer);
         beginDrag(reinterpret_cast<NMLISTVIEW*>(header)->iItem);
         return true;
     case LVN_ODCACHEHINT: {
         const auto* hint = reinterpret_cast<NMLVCACHEHINT*>(header);
-        requestThumbnails(hint->iFrom, hint->iTo);
+        if (mode_ == ViewMode::Details) requestVisible();
+        else requestThumbnails(hint->iFrom, hint->iTo);
         return true;
     }
     case LVN_ITEMCHANGED: {
@@ -1174,7 +1282,7 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
                 fillRect(draw->nmcd.hdc, blank, theme_.bg);
             }
             if (entries_.empty() && !folder_.empty()) {
-                drawMessage(draw->nmcd.hdc, L"This folder is empty", false);
+                drawMessage(draw->nmcd.hdc, emptyMessage_, false);
             }
             break;
         }
@@ -1240,13 +1348,19 @@ void FileList::fillDispInfo(NMLVDISPINFOW& info)
 void FileList::requestThumbnails(int from, int to)
 {
     const int first = std::max(from, 0);
-    const int last = std::min({to, first + kMaxThumbRequests - 1, static_cast<int>(entries_.size()) - 1});
-    // Last to first, so the first visible row ends up at the front of the worker's queue.
-    for (int i = last; i >= first; --i) {
+    if (first != thumbFirst_) {
+        worker_.reset();
+        thumbFirst_ = first;
+    }
+    // Keep even a viewport of opaque square thumbnails within the cache.
+    const int side = std::clamp(worker_.pixelSize(), 1, 256);
+    const int capacity = std::min(kMaxThumbRequests, (16 * 1024 * 1024) / (4 * side * side));
+    const int last = std::min({to, first + capacity - 1, static_cast<int>(entries_.size()) - 1});
+    // Queue missing visible rows in display order. Cached rows consume no queue slots.
+    for (int i = first; i <= last; ++i) {
         const FileEntry& entry = entries_[static_cast<size_t>(i)];
-        if (wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) == nullptr) {
-            worker_.request(entry.path, entry.modified);
-        }
+        if (wantsThumbnail(entry) && !cache_.find(entry.path, entry.modified) &&
+            !worker_.request(entry.path, entry.modified)) break;
     }
 }
 
@@ -2193,6 +2307,7 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         // Scrolling moves rows under a still cursor.
         const LRESULT scrolled = DefSubclassProc(hwnd, message, wParam, lParam);
         self->updateHotRow();
+        self->positionEdit();
         return scrolled;
     }
     case WM_SETFOCUS:

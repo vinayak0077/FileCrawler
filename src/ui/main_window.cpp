@@ -74,6 +74,10 @@ Result<void> MainWindow::create(HINSTANCE instance)
     if (hwnd_ == nullptr) {
         return Fail(ErrorCode::IoError, L"CreateWindowExW failed", GetLastError());
     }
+    if (auto created = sidebarButton_.create(hwnd_, instance, kCommandSidebar, L'\xE700',
+                                             L"Toggle sidebar (Ctrl+B)"); !created.ok()) {
+        return created.error();
+    }
     if (auto created = backButton_.create(hwnd_, instance, kCommandBack, L'\xE72B', L"Back"); !created.ok()) {
         return created.error();
     }
@@ -98,9 +102,9 @@ Result<void> MainWindow::create(HINSTANCE instance)
         return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd_,
                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     };
-    copyOnlyButton_ = makeOption(kCommandCrawlerCopyOnly, L"Copy the map only");
-    keepFileButton_ = makeOption(kCommandCrawlerKeepFile, L"Copy the map and save it in the project");
-    if (copyOnlyButton_ == nullptr || keepFileButton_ == nullptr) {
+    firstOption_ = makeOption(kCommandOptionFirst, L"Copy the map only");
+    secondOption_ = makeOption(kCommandOptionSecond, L"Copy the map and save it in the project");
+    if (firstOption_ == nullptr || secondOption_ == nullptr) {
         return Fail(ErrorCode::IoError, L"CreateWindowExW failed for the crawler options", GetLastError());
     }
     if (auto created = tabStrip_.create(hwnd_, instance); !created.ok()) {
@@ -154,6 +158,18 @@ void MainWindow::setNavigationState(bool canBack, bool canForward, bool canUp)
     EnableWindow(upButton_.handle(), canUp);
 }
 
+void MainWindow::setSidebarCompact(bool compact)
+{
+    compact_ = compact;
+    sidebar_.setCompact(compact);
+    styleSettingsButton();
+    if (settingsVisible_ && !crawlerPage_) {
+        InvalidateRect(firstOption_, nullptr, FALSE);
+        InvalidateRect(secondOption_, nullptr, FALSE);
+    }
+    updateLayout();
+}
+
 void MainWindow::togglePreview()
 {
     previewVisible_ = !previewVisible_;
@@ -199,10 +215,14 @@ void MainWindow::showCrawlerPage(bool open)
     crawlerPage_ = open;
     SetWindowTextW(toolButton_, open ? L"Back to tools" : L"ProjectCrawler"); // also what screen readers say
     InvalidateRect(toolButton_, nullptr, TRUE);
-    for (const HWND option : {copyOnlyButton_, keepFileButton_}) {
-        ShowWindow(option, open ? SW_SHOW : SW_HIDE);
+    // The two pages share the same pair of owner-drawn choices.
+    SetWindowTextW(firstOption_, open ? L"Copy the map only" : L"Compact");
+    SetWindowTextW(secondOption_, open ? L"Copy the map and save it in the project" : L"Extended");
+    for (const HWND option : {firstOption_, secondOption_}) {
+        ShowWindow(option, settingsVisible_ ? SW_SHOW : SW_HIDE);
+        InvalidateRect(option, nullptr, FALSE);
     }
-    InvalidateRect(hwnd_, nullptr, TRUE);
+    updateLayout();
 }
 
 void MainWindow::paintSettings(HDC dc, const RECT& page) const
@@ -221,6 +241,10 @@ void MainWindow::paintSettings(HDC dc, const RECT& page) const
     RECT section{title.left, page.top + MulDiv(56, dpi, kBaseDpi), title.right, page.bottom};
     DrawTextW(dc, crawlerPage_ ? L"WHEN THE SPIDER ICON IS CLICKED" : L"TOOLS", -1, &section,
               DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    if (!crawlerPage_) {
+        section.top = page.top + MulDiv(160, dpi, kBaseDpi);
+        DrawTextW(dc, L"SIDEBAR LAYOUT", -1, &section, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
+    }
     SelectObject(dc, oldFont);
 }
 
@@ -252,13 +276,14 @@ void MainWindow::drawToolButton(const DRAWITEMSTRUCT& item) const
 }
 
 // A radio-button row: the chosen option has a filled dot.
-void MainWindow::drawCrawlerOption(const DRAWITEMSTRUCT& item) const
+void MainWindow::drawSettingsOption(const DRAWITEMSTRUCT& item) const
 {
     const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
     const auto scale = [dpi](int value) { return MulDiv(value, dpi, kBaseDpi); };
     const HDC dc = item.hDC;
     RECT r = item.rcItem;
-    const bool chosen = (item.hwndItem == keepFileButton_) == crawlerKeepsFile_;
+    const bool chosen = (item.hwndItem == secondOption_) ==
+                        (crawlerPage_ ? crawlerKeepsFile_ : !compact_);
     SetDCBrushColor(dc, (item.itemState & ODS_SELECTED) != 0 ? theme_.hover : theme_.surface);
     FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     SetDCBrushColor(dc, (item.itemState & ODS_FOCUS) != 0 ? theme_.accent : theme_.border);
@@ -294,17 +319,26 @@ void MainWindow::drawCrawlerOption(const DRAWITEMSTRUCT& item) const
 void MainWindow::styleSettingsButton()
 {
     Theme theme = theme_;
-    theme.bg = theme_.surface; // the sidebar is surface too
+    theme.bg = compact_ ? theme_.bg : theme_.surface;
     // IconButton picks its glyph colour from the theme, so override both candidates.
     theme.text = theme.accent = settingsVisible_ ? theme_.accent : theme_.textMuted;
     settingsButton_.setTheme(theme);
 }
 
+void MainWindow::notify(const std::wstring& message)
+{
+    if (!hwnd_ || IsIconic(hwnd_) || !IsWindowEnabled(hwnd_)) return;
+    const RECT& status = layout_.statusBarRect;
+    notification_.show(hwnd_, message.c_str(), theme_, 3200, status.bottom - status.top);
+}
+
 void MainWindow::applyWindowChrome(const Theme& theme)
 {
     theme_ = theme;
+    notification_.setTheme(theme);
     Theme navTheme = theme;
     navTheme.bg = theme.surface; // the nav buttons sit on the address row, which is surface
+    sidebarButton_.setTheme(navTheme);
     backButton_.setTheme(navTheme);
     forwardButton_.setTheme(navTheme);
     upButton_.setTheme(navTheme);
@@ -382,8 +416,14 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             }
         }
         break;
+    case WM_FC_DROP_MENU: {
+        auto& popup = *reinterpret_cast<DropMenu*>(lParam);
+        popup.handled = true;
+        return commandBar_.showMenu(popup.menu, popup.at);
+    }
     case WM_SIZE:
-        updateLayout();
+        if (wParam == SIZE_MINIMIZED) notification_.dismiss();
+        else updateLayout();
         return 0;
     case WM_SETFOCUS:
         SetFocus(fileList_.handle());
@@ -398,8 +438,8 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             drawToolButton(*item);
             return TRUE;
         }
-        if (item->hwndItem == copyOnlyButton_ || item->hwndItem == keepFileButton_) {
-            drawCrawlerOption(*item);
+        if (item->hwndItem == firstOption_ || item->hwndItem == secondOption_) {
+            drawSettingsOption(*item);
             return TRUE;
         }
         break;
@@ -415,16 +455,30 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        if (id == kCommandSidebar) {
+            setSidebarCompact(!compact_);
+            if (onSidebarModeChanged) onSidebarModeChanged(compact_);
+            return 0;
+        }
         if (id == kCommandCrawlerSettings && HIWORD(wParam) == BN_CLICKED) {
             showCrawlerPage(!crawlerPage_);
             return 0;
         }
-        if ((id == kCommandCrawlerCopyOnly || id == kCommandCrawlerKeepFile) && HIWORD(wParam) == BN_CLICKED) {
-            const bool keep = id == kCommandCrawlerKeepFile;
+        if ((id == kCommandOptionFirst || id == kCommandOptionSecond) && HIWORD(wParam) == BN_CLICKED) {
+            if (!settingsVisible_) return 0;
+            if (!crawlerPage_) {
+                const bool compact = id == kCommandOptionFirst;
+                if (compact != compact_) {
+                    setSidebarCompact(compact);
+                    if (onSidebarModeChanged) onSidebarModeChanged(compact);
+                }
+                return 0;
+            }
+            const bool keep = id == kCommandOptionSecond;
             if (keep != crawlerKeepsFile_) {
                 crawlerKeepsFile_ = keep;
-                InvalidateRect(copyOnlyButton_, nullptr, TRUE);
-                InvalidateRect(keepFileButton_, nullptr, TRUE);
+                InvalidateRect(firstOption_, nullptr, TRUE);
+                InvalidateRect(secondOption_, nullptr, TRUE);
                 if (onCrawlerKeepsFileChanged) {
                     onCrawlerKeepsFileChanged(keep);
                 }
@@ -437,7 +491,7 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             if (onCommand) {
                 onCommand(id);
             }
-            SetFocus(fileList_.handle()); // keep keyboard keys working after a button click
+            if (!fileList_.isRenaming()) SetFocus(fileList_.handle());
             return 0;
         }
         break;
@@ -476,7 +530,12 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             sidebar_.refreshDrives();
         }
         break;
+    case WM_CLOSE:
+        statusBar_.transfers.dismiss();
+        fileList_.cancelEdit();
+        break;
     case WM_DESTROY:
+        notification_.dismiss();
         PostQuitMessage(0);
         return 0;
     default:
@@ -490,9 +549,9 @@ void MainWindow::updateLayout()
     RECT client{};
     GetClientRect(hwnd_, &client);
     const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
-    layout_ = computeLayout(client, previewVisible_, dpi);
+    layout_ = computeLayout(client, previewVisible_, dpi, compact_);
 
-    HDWP batch = BeginDeferWindowPos(13);
+    HDWP batch = BeginDeferWindowPos(16);
     const auto place = [&batch](HWND child, const RECT& r) {
         if (batch != nullptr) {
             batch = DeferWindowPos(batch, child, nullptr, r.left, r.top, r.right - r.left,
@@ -503,7 +562,7 @@ void MainWindow::updateLayout()
     const LONG size = MulDiv(kNavButtonSize, dpi, kBaseDpi);
     LONG left = layout_.addressRowRect.left + MulDiv(kPadding, dpi, kBaseDpi);
     const LONG top = layout_.addressBarRect.top;
-    for (const HWND button : {backButton_.handle(), forwardButton_.handle(), upButton_.handle()}) {
+    for (const HWND button : {sidebarButton_.handle(), backButton_.handle(), forwardButton_.handle(), upButton_.handle()}) {
         place(button, RECT{left, top, left + size, top + size});
         left += size + MulDiv(kGap, dpi, kBaseDpi);
     }
@@ -523,9 +582,9 @@ void MainWindow::updateLayout()
     const LONG toolTop = layout_.listRect.top + MulDiv(84, dpi, kBaseDpi);
     place(toolButton_, RECT{toolLeft, toolTop, toolLeft + MulDiv(280, dpi, kBaseDpi),
                             toolTop + MulDiv(56, dpi, kBaseDpi)});
-    LONG optionTop = toolTop + MulDiv(72, dpi, kBaseDpi);
-    for (const HWND option : {copyOnlyButton_, keepFileButton_}) {
-        place(option, RECT{toolLeft, optionTop, toolLeft + MulDiv(360, dpi, kBaseDpi),
+    LONG optionTop = toolTop + MulDiv(crawlerPage_ ? 72 : 104, dpi, kBaseDpi);
+    for (const HWND option : {firstOption_, secondOption_}) {
+        place(option, RECT{toolLeft, optionTop, toolLeft + MulDiv(crawlerPage_ ? 360 : 280, dpi, kBaseDpi),
                            optionTop + MulDiv(40, dpi, kBaseDpi)});
         optionTop += MulDiv(48, dpi, kBaseDpi);
     }
@@ -545,6 +604,7 @@ void MainWindow::updateLayout()
     fileList_.setBounds(layout_.listRect);
     previewPane_.setBounds(layout_.previewRect);
     statusBar_.setBounds(layout_.statusBarRect);
+    notification_.layout(layout_.statusBarRect.bottom - layout_.statusBarRect.top);
     InvalidateRect(hwnd_, nullptr, TRUE); // border lines move when the preview toggles
 }
 
@@ -559,7 +619,7 @@ void MainWindow::applyDpi()
     statusBar_.setDpi(dpi);
 }
 
-void MainWindow::paintBackground(HDC dc) const
+void MainWindow::paintBackground(HDC dc)
 {
     RECT client{};
     GetClientRect(hwnd_, &client);
@@ -576,7 +636,33 @@ void MainWindow::paintBackground(HDC dc) const
     const RECT& status = layout_.statusBarRect;
     const RECT& side = layout_.sidebarRect;
     fill(RECT{status.left, status.top - line, status.right, status.top}, theme_.border);
-    fill(RECT{side.right, side.top, side.right + line, side.bottom}, theme_.border);
+    const RECT& body = layout_.listRect;
+    if (!compact_) {
+        fill(RECT{body.left - line, body.top, body.left, body.bottom}, theme_.border);
+    } else if (!settingsVisible_ && body.left > side.right && body.bottom > body.top) {
+        // Soften the header's exposed left edge into the gutter. Read the actual
+        // header bounds, so icon views and hidden columns leave no painted stub.
+        const RECT gutter{side.right, body.top, body.left, body.bottom};
+        if (RectVisible(dc, &gutter)) {
+            const HWND list = fileList_.handle();
+            const HWND header = list ? ListView_GetHeader(list) : nullptr;
+            RECT bounds{};
+            if (header && IsWindowVisible(header) && GetWindowRect(header, &bounds)) {
+                MapWindowPoints(nullptr, hwnd_, reinterpret_cast<POINT*>(&bounds), 2);
+                const LONG top = std::max(body.top, bounds.top);
+                const LONG bottom = std::min(body.bottom, bounds.bottom);
+                const LONG width = body.left - side.right;
+                if (bottom > top + line) {
+                    for (LONG offset = 0; offset < width; ++offset) {
+                        const LONG x = side.right + offset;
+                        const int weight = static_cast<int>(100 * offset / width);
+                        fill(RECT{x, top, x + 1, bottom - line}, blend(theme_.bg, theme_.surface, weight));
+                        fill(RECT{x, bottom - line, x + 1, bottom}, blend(theme_.bg, theme_.border, weight));
+                    }
+                }
+            }
+        }
+    }
     if (previewVisible_ && !settingsVisible_) {
         const RECT& preview = layout_.previewRect;
         fill(RECT{preview.left - line, preview.top, preview.left, preview.bottom}, theme_.border);
@@ -588,7 +674,7 @@ void MainWindow::paintBackground(HDC dc) const
         ExcludeClipRect(dc, page.left, page.top, page.right, page.bottom);
     }
     fill(layout_.addressRowRect, theme_.surface);
-    fill(settingsStrip_, theme_.surface);
+    if (!compact_) fill(settingsStrip_, theme_.surface);
     fill(client, theme_.bg);
 }
 

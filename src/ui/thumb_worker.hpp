@@ -16,7 +16,7 @@
 
 namespace fc::ui {
 
-// One background thread that fills a ThumbnailCache. The newest request is served first.
+// One background thread that fills a ThumbnailCache. The visible range is served in display order.
 class ThumbWorker {
 public:
     explicit ThumbWorker(ThumbnailCache& cache) : cache_(cache) {}
@@ -25,10 +25,13 @@ public:
     ThumbWorker(const ThumbWorker&) = delete;
     ThumbWorker& operator=(const ThumbWorker&) = delete;
 
-    // Starts the thread. notify gets WM_FC_THUMB_READY after new thumbnails are cached.
+    // Configures lazy startup. notify gets WM_FC_THUMB_READY after new thumbnails are cached.
     void start(HWND notify, int size);
-    // Ignored if the same path and time are already queued or have failed before.
-    void request(const Path& path, uint64_t modified);
+    // Discard the previous viewport and invalidate its in-flight result.
+    void reset();
+    int pixelSize() const { return size_; }
+    // False when the viewport queue has filled.
+    bool request(const Path& path, uint64_t modified);
     // The UI thread calls this when it handles WM_FC_THUMB_READY, so the next batch posts again.
     void acknowledge() { notifyPending_ = false; }
 
@@ -37,6 +40,7 @@ private:
         Path path;
         uint64_t modified = 0;
         std::wstring key;
+        size_t generation;
     };
 
     void run();
@@ -46,8 +50,9 @@ private:
     int size_ = 0;
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::deque<Request> queue_;               // front = newest
+    std::deque<Request> queue_;               // front = next visible row
     std::unordered_set<std::wstring> known_;  // queued or failed
+    size_t generation_ = 0;
     bool stop_ = false;
     std::atomic<bool> notifyPending_{false};
     std::thread thread_;

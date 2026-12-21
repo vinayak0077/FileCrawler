@@ -10,6 +10,8 @@
 #include "ui/file_list.hpp"
 #include "ui/icon_button.hpp"
 #include "ui/layout.hpp"
+#include "ui/notification.hpp"
+#include <string>
 #include "ui/preview_pane.hpp"
 #include "ui/search_box.hpp"
 #include "ui/sidebar.hpp"
@@ -40,8 +42,9 @@ inline constexpr int kCommandBuildIndex = 114;
 inline constexpr int kCommandSettings = 115;
 inline constexpr int kCommandCrawlerSettings = 116; // the ProjectCrawler row in Settings > Tools
 inline constexpr int kCommandUndo = 117;
-inline constexpr int kCommandCrawlerCopyOnly = 130; // options on Settings > ProjectCrawler
-inline constexpr int kCommandCrawlerKeepFile = 131;
+inline constexpr int kCommandSidebar = 132;
+inline constexpr int kCommandOptionFirst = 130; // shared Settings choices
+inline constexpr int kCommandOptionSecond = 131;
 // Posted to the main window when the Project Crawler script has finished.
 inline constexpr UINT kMapDoneMessage = WM_APP + 0x200;
 
@@ -55,6 +58,9 @@ public:
 
     Result<void> create(HINSTANCE instance);
     void show(int showCommand);
+    const Theme& theme() const { return theme_; }
+    void notify(const std::wstring& message);
+    void dismissNotification() { notification_.dismiss(); }
 
     HWND handle() const { return hwnd_; }
     const Layout& layout() const { return layout_; }
@@ -69,6 +75,10 @@ public:
 
     void setNavigationState(bool canBack, bool canForward, bool canUp);
     void togglePreview();
+    bool previewVisible() const { return previewVisible_; }
+    void setSidebarCompact(bool compact);
+    bool sidebarCompact() const { return compact_; }
+    std::function<void(bool)> onSidebarModeChanged;
     // The settings page takes the place of the file list and preview pane.
     void setSettingsVisible(bool visible);
     bool settingsVisible() const { return settingsVisible_; }
@@ -95,13 +105,15 @@ private:
     void showCrawlerPage(bool open);
     void paintSettings(HDC dc, const RECT& page) const;
     void drawToolButton(const DRAWITEMSTRUCT& item) const;
-    void drawCrawlerOption(const DRAWITEMSTRUCT& item) const;
+    void drawSettingsOption(const DRAWITEMSTRUCT& item) const;
     void updateFont();
     void applyDpi();
-    void paintBackground(HDC dc) const;
+    void paintBackground(HDC dc);
     bool forwardShellMenu(UINT message, WPARAM wParam, LPARAM lParam, LRESULT& result) const;
 
     HWND hwnd_ = nullptr;
+    IconButton sidebarButton_;
+    bool compact_ = true;
     IconButton backButton_;
     IconButton forwardButton_;
     IconButton upButton_;
@@ -116,8 +128,8 @@ private:
     bool settingsVisible_ = false;
     bool crawlerPage_ = false; // Settings > ProjectCrawler instead of the Tools list
     HWND toolButton_ = nullptr; // "ProjectCrawler" on the Tools list, "Back" on its page
-    HWND copyOnlyButton_ = nullptr;
-    HWND keepFileButton_ = nullptr;
+    HWND firstOption_ = nullptr;
+    HWND secondOption_ = nullptr;
     bool crawlerKeepsFile_ = false;
     TabStrip tabStrip_;
     AddressBar addressBar_;
@@ -127,6 +139,7 @@ private:
     CommandBar commandBar_;
     Sidebar sidebar_;
     StatusBar statusBar_;
+    Notification notification_;
 };
 
 } // namespace fc::ui

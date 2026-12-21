@@ -9,8 +9,8 @@ namespace fc::ui {
 
 namespace {
 
-constexpr size_t kMaxQueued = 64;
-constexpr size_t kMaxKnown = 20000;
+constexpr size_t kMaxQueued = 256;
+constexpr size_t kMaxKnown = 512;
 
 } // namespace
 
@@ -22,6 +22,7 @@ ThumbWorker::~ThumbWorker()
     }
     wake_.notify_all();
     if (thread_.joinable()) {
+        CancelSynchronousIo(thread_.native_handle());
         thread_.join();
     }
 }
@@ -33,30 +34,34 @@ void ThumbWorker::start(HWND notify, int size)
     }
     notify_ = notify;
     size_ = size;
-    thread_ = std::thread([this] { run(); });
 }
 
-void ThumbWorker::request(const Path& path, uint64_t modified)
+void ThumbWorker::reset()
 {
-    if (!thread_.joinable()) {
-        return;
-    }
+    std::lock_guard lock(mutex_);
+    ++generation_;
+    queue_.clear();
+    known_.clear();
+}
+
+bool ThumbWorker::request(const Path& path, uint64_t modified)
+{
+    if (!notify_) return false;
+    if (!thread_.joinable()) thread_ = std::thread([this] { run(); });
     std::wstring key = path + L'|' + std::to_wstring(modified);
     {
         std::lock_guard lock(mutex_);
         if (known_.size() > kMaxKnown) {
             known_.clear();
+            for (const auto& item : queue_) known_.insert(item.key);
         }
-        if (!known_.insert(key).second) {
-            return;
-        }
-        queue_.push_front(Request{path, modified, std::move(key)});
-        while (queue_.size() > kMaxQueued) {
-            known_.erase(queue_.back().key);
-            queue_.pop_back();
-        }
+        if (known_.contains(key)) return true;
+        if (queue_.size() >= kMaxQueued) return false;
+        known_.insert(key);
+        queue_.push_back(Request{path, modified, std::move(key), generation_});
     }
     wake_.notify_one();
+    return true;
 }
 
 void ThumbWorker::run()
@@ -75,17 +80,14 @@ void ThumbWorker::run()
         }
 
         auto image = platform::ThumbnailJob::make(request.path, size_);
-        if (!image.ok()) {
-            continue; // the key stays in known_, so this file is not retried
-        }
-        cache_.put(request.path, request.modified, std::move(image.value()));
         {
             std::lock_guard lock(mutex_);
+            if (stop_ || request.generation != generation_ || !image.ok()) continue;
+            cache_.put(request.path, request.modified, std::move(image.value()));
             known_.erase(request.key);
         }
-        if (!notifyPending_.exchange(true)) {
-            PostMessageW(notify_, WM_FC_THUMB_READY, 0, 0);
-        }
+        if (!notifyPending_.exchange(true) && !PostMessageW(notify_, WM_FC_THUMB_READY, 0, 0))
+            notifyPending_ = false;
     }
     if (comReady) {
         CoUninitialize();

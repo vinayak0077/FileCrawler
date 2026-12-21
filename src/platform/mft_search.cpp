@@ -3,7 +3,7 @@
 #include <windows.h>
 
 #include <cwctype>
-#include <limits>
+#include <unordered_set>
 #include <utility>
 
 #include "core/mft_cache.hpp"
@@ -38,12 +38,8 @@ bool isUnder(const Path& path, const Path& folder)
     if (path.size() <= folder.size() || path[folder.size()] != L'\\') {
         return false;
     }
-    for (size_t i = 0; i < folder.size(); ++i) {
-        if (upper(path[i]) != upper(folder[i])) {
-            return false;
-        }
-    }
-    return true;
+    return CompareStringOrdinal(path.data(), static_cast<int>(folder.size()), folder.data(),
+                                static_cast<int>(folder.size()), TRUE) == CSTR_EQUAL;
 }
 
 uint64_t combine(DWORD high, DWORD low)
@@ -53,12 +49,12 @@ uint64_t combine(DWORD high, DWORD low)
 
 }  // namespace
 
-std::shared_ptr<const MftIndex> MftIndexSlot::get()
+std::shared_ptr<const MftIndex> MftIndexSlot::get(const std::atomic_bool* cancel)
 {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (!index_) {
-        auto loaded = MftCache::load(MftSearch::cachePath(drive_));
-        if (loaded.ok()) {
+        auto loaded = MftCache::load(MftSearch::cachePath(drive_), cancel);
+        if (loaded.ok() && loaded.value().drive() == drive_) {
             index_ = std::make_shared<const MftIndex>(std::move(loaded.value()));
             ready_.store(true);
         }
@@ -92,7 +88,7 @@ bool MftSearch::hasCache(wchar_t drive)
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-Result<void> MftSearch::saveCache(const MftIndex& index)
+Result<void> MftSearch::saveCache(const MftIndex& index, const std::atomic_bool* stop)
 {
     const Path folder = cacheFolder();
     if (folder.empty()) {
@@ -101,7 +97,7 @@ Result<void> MftSearch::saveCache(const MftIndex& index)
     if (!CreateDirectoryW(folder.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         return Fail(ErrorCode::IoError, L"Cannot create " + folder, GetLastError());
     }
-    return MftCache::save(index, cachePath(index.drive()));
+    return MftCache::save(index, cachePath(index.drive()), stop);
 }
 
 void MftSearch::cancel()
@@ -116,7 +112,7 @@ void MftSearch::search(Path root, std::wstring query, std::function<void(const F
         return;
     }
 
-    const std::shared_ptr<const MftIndex> index = slot_->get();
+    const std::shared_ptr<const MftIndex> index = slot_->get(&cancelled_);
     if (!index || root.size() < 2 || root[1] != L':' || upper(root[0]) != index->drive()) {
         fallback_.setFilter(filter_);
         fallback_.search(std::move(root), std::move(query), std::move(onHit));
@@ -128,8 +124,9 @@ void MftSearch::search(Path root, std::wstring query, std::function<void(const F
         folder.pop_back();
     }
 
-    // Name and type are in the index; only size and date cost one GetFileAttributesExW, and
-    // only for records that already passed every other check.
+    // Verify snapshot candidates, then reconcile new names on this explicit search only.
+    std::unordered_set<Path> seen;
+    size_t chars = 0;
     const auto emit = [&](size_t i) {
         const MftRecord& record = index->at(i);
         const bool isDir = index->isDirectory(i);
@@ -140,15 +137,22 @@ void MftSearch::search(Path root, std::wstring query, std::function<void(const F
         if (!isUnder(path, folder)) {
             return;
         }
+        // Normalize the root spelling to match the walk even for differently cased drive letters.
+        path.replace(0, folder.size(), folder);
         FileEntry entry;
         entry.name = record.name;
         entry.attributes = record.attributes;
         entry.isDirectory = isDir;
-        if (filter_.needsStat()) {
-            WIN32_FILE_ATTRIBUTE_DATA data{};
-            if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
-                return;
-            }
+        {
+            WIN32_FIND_DATAW data{};
+            const HANDLE found = FindFirstFileExW(path.c_str(), FindExInfoBasic, &data,
+                                                   FindExSearchNameMatch, nullptr, 0);
+            if (found == INVALID_HANDLE_VALUE) return;
+            FindClose(found);
+            if (record.name != data.cFileName) return;
+            if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+                ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) != isDir) return;
+            entry.attributes = data.dwFileAttributes;
             entry.size = isDir ? 0 : combine(data.nFileSizeHigh, data.nFileSizeLow);
             entry.modified = combine(data.ftLastWriteTime.dwHighDateTime,
                                      data.ftLastWriteTime.dwLowDateTime);
@@ -156,25 +160,21 @@ void MftSearch::search(Path root, std::wstring query, std::function<void(const F
                 return;
             }
         }
+        if (!seen.insert(path).second) return;
+        chars += path.size();
         entry.path = std::move(path);
         onHit(entry);
     };
 
-    if (query.empty()) { // filter only: visit every record, no hit list in memory
-        for (size_t i = 0; i < index->size(); ++i) {
-            if (cancelled_.load()) {
-                return;
-            }
-            emit(i);
-        }
-        return;
-    }
-    for (const size_t i : index->search(query, std::numeric_limits<size_t>::max())) {
-        if (cancelled_.load()) {
-            return;
-        }
+    index->visit(query, cancelled_, [&](size_t i) {
         emit(i);
-    }
+        return seen.size() < 10000 && chars < 4000000;
+    });
+    if (cancelled_) return;
+    fallback_.setFilter(filter_);
+    fallback_.search(std::move(root), std::move(query), [&](const FileEntry& entry) {
+        if (!seen.contains(entry.path)) onHit(entry);
+    });
 }
 
 }  // namespace fc::platform

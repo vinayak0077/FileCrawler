@@ -62,3 +62,17 @@ FC_TEST(thumbnailCacheDefaultHoldsFiveHundred)
     FC_CHECK(cache.find(L"file0", 1) == nullptr);
     FC_CHECK(cache.find(L"file599", 1) != nullptr);
 }
+
+FC_TEST(thumbnailPixelBudget)
+{
+    fc::ThumbnailCache cache(500, 12);
+    cache.put(L"a", 1, image(2));
+    cache.put(L"b", 1, image(2));
+    FC_CHECK(!cache.find(L"a", 1) && cache.bytes() == 8);
+    cache.put(L"b", 2, image(4));
+    FC_CHECK(!cache.size() && !cache.bytes());
+    for (int i = 0; i < 10000; ++i) cache.put(std::to_wstring(i), 1, image(1));
+    FC_CHECK(cache.size() == 3 && cache.bytes() == 12);
+    cache.clear();
+    FC_CHECK(!cache.bytes());
+}

@@ -24,6 +24,7 @@ public:
     void setBounds(const RECT& bounds);
     void setTheme(const Theme& theme);
     void setDpi(int dpi);
+    void setCompact(bool compact);
     void setCurrentPath(const fc::Path& path); // highlights the matching item
     void refreshDrives();                      // re-enumerates drives
     void setPins(const std::wstring& joined);  // call after create()
@@ -68,8 +69,8 @@ private:
     void invalidateItem(int index);
     void moveFocus(int direction);
     void navigateTo(int index);
-    // Rows are items_ (quick access, pins, DRIVES header) followed by the visible tree rows.
-    int rowCount() const { return static_cast<int>(items_.size() + tree_.rows().size()); }
+    // Rows are items_ (quick access, pins, DRIVES header) followed by drive roots in compact mode or visible tree rows in extended mode.
+    int rowCount() const { return static_cast<int>(items_.size() + (compact_ ? drives_.size() : tree_.rows().size())); }
     bool isHeaderRow(int index) const { return index < static_cast<int>(items_.size()) && items_[index].isHeader; }
     fc::Path pathOfRow(int index) const;
     const Drive* driveFor(const std::wstring& root) const;
@@ -83,6 +84,14 @@ private:
     void savePins();
     void unpinMenu(LPARAM lParam);
 
+    void updateTip();
+    void updateShape();
+    int topPadding() const { return metrics_.padding - (compact_ ? metrics_.sidebarItemHeight : 0); }
+    bool compact_ = true;
+    int shapeWidth_ = -1, shapeHeight_ = -1, shapeDpi_ = 0;
+    bool keyboardFocus_ = false;
+    HWND tip_ = nullptr;
+    std::wstring tipText_;
     HWND hwnd_ = nullptr;
     Theme theme_ = Theme::dark();
     int dpi_ = 96;

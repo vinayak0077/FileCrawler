@@ -1,60 +1,57 @@
 #include "platform/folder_size_job.hpp"
-
-#include <cstdint>
+#include <string_view>
 #include <utility>
-#include <vector>
 
 namespace fc::platform {
-
-FolderSizeJob::~FolderSizeJob() {
-    stop();
+void FolderSizeJob::stop()
+{
+    cancel_ = true;
+    if (thread_.joinable()) {
+        CancelSynchronousIo(thread_.native_handle());
+        thread_.join();
+    }
 }
 
-void FolderSizeJob::start(Path folder, HWND target, UINT message) {
+void FolderSizeJob::start(Path folder, HWND target, UINT message)
+{
     stop();
     cancel_ = false;
-    thread_ = std::thread([this, folder = std::move(folder), target, message]() mutable {
-        run(std::move(folder), target, message);
+    bytes = inaccessible = links = error = 0;
+    thread_ = std::thread([this, folder = std::move(folder), target, message] {
+        auto failed = [this](DWORD code) {
+            ++inaccessible;
+            if (!error) error = code;
+        };
+        // Depth-first traversal bounds memory even in a folder with millions of siblings.
+        struct Search {
+            HANDLE h;
+            ~Search() { if (h != INVALID_HANDLE_VALUE) FindClose(h); }
+        };
+        auto walk = [&](auto&& visit, Path dir, unsigned depth) -> void {
+            if (cancel_) return;
+            if (depth > 256) { failed(ERROR_DIRECTORY); return; }
+            if (!dir.ends_with(L'\\')) dir += L'\\';
+            WIN32_FIND_DATAW data{};
+            Search find{FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &data,
+                                        FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH)};
+            if (find.h == INVALID_HANDLE_VALUE) {
+                const auto code = GetLastError();
+                if (code != ERROR_FILE_NOT_FOUND) failed(code);
+                return;
+            }
+            do {
+                if (cancel_) return;
+                const std::wstring_view name(data.cFileName);
+                if (name == L"." || name == L"..") continue;
+                if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ++links;
+                else if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) visit(visit, dir + data.cFileName, depth + 1);
+                else bytes += (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+            } while (FindNextFileW(find.h, &data));
+            const auto code = GetLastError();
+            if (code != ERROR_NO_MORE_FILES) failed(code);
+        };
+        try { walk(walk, folder, 0); } catch (...) { failed(ERROR_NOT_ENOUGH_MEMORY); }
+        if (!cancel_) PostMessageW(target, message, 0, 0);
     });
 }
-
-void FolderSizeJob::stop() {
-    cancel_ = true;
-    if (thread_.joinable()) thread_.join();
-}
-
-void FolderSizeJob::run(Path folder, HWND target, UINT message) {
-    uint64_t total = 0;
-    std::vector<Path> stack;
-    stack.push_back(std::move(folder));
-
-    while (!stack.empty() && !cancel_) {
-        Path dir = std::move(stack.back());
-        stack.pop_back();
-        if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
-
-        WIN32_FIND_DATAW data{};
-        HANDLE find = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &data,
-                                       FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (find == INVALID_HANDLE_VALUE) continue;
-        do {
-            if (cancel_) break;
-            const wchar_t* name = data.cFileName;
-            if (name[0] == L'.' && (name[1] == L'\0' || (name[1] == L'.' && name[2] == L'\0'))) continue;
-            if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
-                if ((data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-                    stack.push_back(dir + name);
-                }
-            } else {
-                total += (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-            }
-        } while (FindNextFileW(find, &data));
-        FindClose(find);
-    }
-
-    if (cancel_) return;
-    auto* result = new uint64_t(total);
-    if (!PostMessageW(target, message, 0, reinterpret_cast<LPARAM>(result))) delete result;
-}
-
-}  // namespace fc::platform
+} // namespace fc::platform

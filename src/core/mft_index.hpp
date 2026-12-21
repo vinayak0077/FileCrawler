@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -36,6 +38,10 @@ public:
 
     // "C:\dir\file". Walks parents up to the root (record 5), at most 260 levels.
     Path fullPath(size_t recordIndex) const;
+
+    // Empty query visits all records. Return false from the visitor to stop.
+    void visit(std::wstring_view query, const std::atomic_bool& cancelled,
+               const std::function<bool(size_t)>& visitor) const;
 
     // Case-insensitive substring match on names. Stops after maxHits.
     std::vector<size_t> search(std::wstring_view query, size_t maxHits) const;

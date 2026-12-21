@@ -71,6 +71,7 @@ fc::Result<fc::Listing> DirectoryReader::read(const fc::Path& folder)
         return mapError(error, folder);
     }
 
+    struct FindGuard { HANDLE handle; ~FindGuard() { FindClose(handle); } } guard{find};
     do {
         const std::wstring_view name = data.cFileName;
         if (name == L"." || name == L"..") {
@@ -89,7 +90,6 @@ fc::Result<fc::Listing> DirectoryReader::read(const fc::Path& folder)
     } while (FindNextFileW(find, &data));
 
     const DWORD lastError = GetLastError();
-    FindClose(find);
     if (lastError != ERROR_NO_MORE_FILES) {
         return mapError(lastError, folder);
     }

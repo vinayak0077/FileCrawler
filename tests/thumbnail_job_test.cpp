@@ -70,3 +70,11 @@ FC_TEST(thumbnailJobRejectsMissingFileAndBadSize)
     FC_CHECK(!fc::platform::ThumbnailJob::make(tempFile(L"does_not_exist.png"), 96).ok());
     FC_CHECK(!fc::platform::ThumbnailJob::make(L"C:\\Windows", 0).ok());
 }
+
+FC_TEST(rejectDamagedImage)
+{
+    const auto file = tempFile(L"damaged.png");
+    std::ofstream(std::filesystem::path(file), std::ios::binary) << "not a png";
+    FC_CHECK(!fc::platform::ThumbnailJob::make(file, 128).ok());
+    DeleteFileW(file.c_str());
+}

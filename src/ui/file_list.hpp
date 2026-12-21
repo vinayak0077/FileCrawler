@@ -61,6 +61,8 @@ public:
     GroupBy groupBy() const { return group_; }
     SortDirection groupDirection() const { return groupDirection_; }
 
+    void searchMessage(const wchar_t* message) { emptyMessage_ = message; }
+    void setSearchResults(const Listing& listing);
     void setListing(const Listing& listing);
     SortSpec sortSpec() const { return sortSpec_; }
     // Updates the header arrows; rows are sorted by this spec on the next setListing().
@@ -82,15 +84,21 @@ public:
     std::vector<Path> selectedPaths() const;
 
     const Path& folder() const { return folder_; }
-    int topIndex() const { return ListView_GetTopIndex(hwnd_); }
+    int topIndex() const;
     std::wstring selectedName() const; // focused selected row, or empty
     // Scrolls to topIndex, then selects and reveals selectedName if it still exists.
     void restoreView(int topIndex, std::wstring_view selectedName);
 
     // Renames the only selected row in place. False if impossible (the caller falls back to the dialog).
     bool beginRename();
+    // A draft lives only in the child edit until Enter. No synthetic file-list rows.
+    bool beginCreate(const Path& folder, const std::wstring& initial, bool directory);
+    void cancelEdit() { endRename(false, false); }
+    std::function<void(const Path&, const std::wstring&, bool)> onCreate;
+    std::function<bool()> canEdit;
+    std::vector<FileEntry> selectedEntries() const;
     bool isRenaming() const { return edit_ != nullptr; }
-    // The edit ended with a changed, non-empty name. The path is the file's old path.
+    // The edit ended with a changed name. The path is the file's old path.
     std::function<void(const Path&, const std::wstring&)> onRename;
     // An in-place edit has ended (committed, cancelled, or closed because the row vanished).
     std::function<void()> onRenameEnded;
@@ -158,6 +166,7 @@ private:
     void drawTile(const NMCUSTOMDRAW& draw); // one item in the views other than Details
     void stepGlow();
     bool itemCell(int row, RECT& cell) const; // the whole area an item is drawn in
+    const wchar_t* emptyMessage_ = L"This folder is empty";
     void drawMessage(HDC dc, const wchar_t* text, bool fill);
     void setHotRow(int row);
     void updateHotRow();
@@ -166,6 +175,7 @@ private:
     static LRESULT CALLBACK editProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                      UINT_PTR subclassId, DWORD_PTR refData);
     void endRename(bool commit, bool restoreFocus);
+    bool beginEdit(int row, const FileEntry& entry);
     void positionEdit();
     bool nameRect(int row, RECT& text) const; // same geometry as drawRow / drawTile
     bool editBox(int row, RECT& box) const;
@@ -225,9 +235,11 @@ private:
     int slowRow_ = -1; // row a slow-click may rename
     Path editPath_;
     std::wstring editOld_;
-    std::wstring renamedFrom_; // so restoreView can select the file under its new name
-    std::wstring renamedTo_;
+    bool creating_ = false;
+    bool editDirectory_ = false;
+
     ThumbnailCache cache_;       // declared before worker_, so the worker stops first
+    int thumbFirst_ = -1;
     ThumbWorker worker_{cache_};
 };
 

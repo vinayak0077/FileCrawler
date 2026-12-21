@@ -4,10 +4,11 @@
 
 #include "core/result.hpp"
 #include "ui/theme.hpp"
+#include "ui/transfer_panel.hpp"
 
 namespace fc::ui {
 
-// Empty surface-colored strip. shortcut: header-only, move to status_bar.cpp when it gets content.
+// Selection text and a right-aligned transfer summary share this strip.
 class StatusBar {
 public:
     StatusBar() = default;
@@ -34,13 +35,17 @@ public:
         if (hwnd_ == nullptr) {
             return Fail(ErrorCode::IoError, L"CreateWindowExW failed", GetLastError());
         }
+        if (!transfers.create(parent, hwnd_)) return Fail(ErrorCode::IoError, L"Cannot create transfer panel");
         return Ok();
     }
 
+    TransferPanel transfers;
     HWND handle() const { return hwnd_; }
 
     void setBounds(const RECT& bounds)
     {
+        bounds_ = bounds;
+        transfers.layout(bounds_, theme_);
         MoveWindow(hwnd_, bounds.left, bounds.top, bounds.right - bounds.left,
                    bounds.bottom - bounds.top, TRUE);
     }
@@ -48,6 +53,7 @@ public:
     void setTheme(const Theme& theme)
     {
         theme_ = theme;
+        transfers.layout(bounds_, theme_);
         InvalidateRect(hwnd_, nullptr, FALSE);
     }
 
@@ -69,7 +75,13 @@ private:
             const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
         }
-        const auto* self = reinterpret_cast<const StatusBar*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        auto* self = reinterpret_cast<StatusBar*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (self && message == WM_LBUTTONUP) {
+            RECT r{};
+            GetClientRect(hwnd, &r);
+            if (LOWORD(lParam) >= r.right - self->transfers.reserved()) self->transfers.toggle();
+            return 0;
+        }
         if (message == WM_ERASEBKGND) {
             return 1;
         }
@@ -93,28 +105,17 @@ private:
         FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
 
         const int dpi = static_cast<int>(GetDpiForWindow(hwnd));
-        const auto makeFont = [dpi](const wchar_t* face) {
-            return CreateFontW(-MulDiv(13, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                               CLEARTYPE_QUALITY, DEFAULT_PITCH, face);
-        };
-        HFONT font = makeFont(L"Segoe UI Variable Text");
+        HFONT font = createUiFont(dpi);
         const HGDIOBJ oldFont = SelectObject(dc, font);
-        wchar_t face[LF_FACESIZE]{};
-        GetTextFaceW(dc, LF_FACESIZE, face);
-        if (lstrcmpiW(face, L"Segoe UI Variable Text") != 0) {
-            SelectObject(dc, oldFont);
-            DeleteObject(font);
-            font = makeFont(L"Segoe UI");
-            SelectObject(dc, font);
-        }
-
         wchar_t text[128]{};
         GetWindowTextW(hwnd, text, 128);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, theme_.textMuted);
         RECT area = client;
         area.left += MulDiv(8, dpi, 96);
+        area.right -= transfers.reserved();
+        transfers.paint(dc, client, font);
+        SetTextColor(dc, theme_.textMuted);
         DrawTextW(dc, text, -1, &area, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
 
         BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
@@ -126,6 +127,7 @@ private:
         EndPaint(hwnd, &ps);
     }
 
+    RECT bounds_{};
     HWND hwnd_ = nullptr;
     Theme theme_ = Theme::dark();
 };

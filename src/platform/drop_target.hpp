@@ -56,6 +56,7 @@ private:
 
     HWND hwnd_ = nullptr;
     IDropTargetHelper* helper_ = nullptr; // draws the drag image of the source over this window
+    bool rightDrag_ = false;
     bool hasFiles_ = false;
     DWORD defaultEffect_ = DROPEFFECT_COPY;
     std::vector<Path> paths_;

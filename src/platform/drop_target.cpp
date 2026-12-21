@@ -1,4 +1,5 @@
 #include "platform/drop_target.hpp"
+#include "platform/messages.hpp"
 
 #include <shellapi.h>
 #include <shlobj.h>
@@ -21,8 +22,10 @@ DWORD askDropEffect(HWND owner, POINTL point, DWORD allowed)
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 3, L"Cancel");
     SetForegroundWindow(GetAncestor(owner, GA_ROOT)); // so a click elsewhere closes the menu
-    const int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, owner, nullptr);
-    DestroyMenu(menu);
+    DropMenu popup{menu, {point.x, point.y}};
+    const int id = static_cast<int>(SendMessageW(GetAncestor(owner, GA_ROOT), WM_FC_DROP_MENU, 0,
+                                                  reinterpret_cast<LPARAM>(&popup)));
+    if (!popup.handled) { DestroyMenu(menu); return DROPEFFECT_NONE; }
     return id == 1 ? DROPEFFECT_COPY : id == 2 ? DROPEFFECT_MOVE : DROPEFFECT_NONE;
 }
 
@@ -139,6 +142,7 @@ void DropTarget::update(DWORD keyState, POINTL point, DWORD* effect)
 
 HRESULT DropTarget::DragEnter(IDataObject* data, DWORD keyState, POINTL point, DWORD* effect)
 {
+    rightDrag_ = (keyState & MK_RBUTTON) != 0;
     hasFiles_ = readPaths(data);
     update(keyState, point, effect);
     if (helper_ == nullptr && data != nullptr) { // only while a drag is over us; without it just no image
@@ -153,6 +157,7 @@ HRESULT DropTarget::DragEnter(IDataObject* data, DWORD keyState, POINTL point, D
 
 HRESULT DropTarget::DragOver(DWORD keyState, POINTL point, DWORD* effect)
 {
+    rightDrag_ = rightDrag_ || (keyState & MK_RBUTTON) != 0;
     update(keyState, point, effect);
     if (helper_ != nullptr) {
         POINT screen{point.x, point.y};
@@ -199,9 +204,10 @@ HRESULT DropTarget::Drop(IDataObject* data, DWORD keyState, POINTL point, DWORD*
     if (onLeave) {
         onLeave();
     }
-    if (chosen != DROPEFFECT_NONE && (keyState & MK_RBUTTON) != 0) {
+    if (chosen != DROPEFFECT_NONE && (rightDrag_ || (keyState & MK_RBUTTON) != 0)) {
         chosen = askDropEffect(hwnd_, point, allowed);
     }
+    rightDrag_ = false;
     if (chosen != DROPEFFECT_NONE && !paths.empty() && onDrop) {
         onDrop(std::move(paths), chosen, POINT{point.x, point.y});
     }

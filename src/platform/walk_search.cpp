@@ -58,16 +58,19 @@ void WalkSearch::search(Path root, std::wstring query,
         pending.pop_back();
 
         WIN32_FIND_DATAW data{};
-        HANDLE handle = FindFirstFileExW(joinPath(dir, L"*").c_str(), FindExInfoBasic, &data,
+        const Path pattern = joinPath(dir, L"*");
+        HANDLE handle = FindFirstFileExW(pattern.c_str(), FindExInfoBasic, &data,
                                          FindExSearchNameMatch, nullptr,
                                          FIND_FIRST_EX_LARGE_FETCH);
+        if (handle == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER)
+            handle = FindFirstFileW(pattern.c_str(), &data);
         if (handle == INVALID_HANDLE_VALUE) {
             continue;
         }
 
+        struct FindGuard { HANDLE h; ~FindGuard() { FindClose(h); } } guard{handle};
         do {
             if (cancel_.load()) {
-                FindClose(handle);
                 return;
             }
             if (isDotEntry(data.cFileName) ||
@@ -105,7 +108,6 @@ void WalkSearch::search(Path root, std::wstring query,
             }
         } while (FindNextFileW(handle, &data));
 
-        FindClose(handle);
     }
 }
 

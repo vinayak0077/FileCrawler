@@ -20,12 +20,11 @@ bool isRoot(uint64_t ref)
 void MftIndex::reserve(size_t count)
 {
     records_.reserve(count);
-    lookup_.reserve(count);
 }
 
 void MftIndex::add(MftRecord record)
 {
-    lookup_.emplace(record.ref, records_.size());
+    if (record.attributes & kDirectoryAttribute) lookup_.emplace(record.ref, records_.size());
     records_.push_back(std::move(record));
 }
 
@@ -68,35 +67,47 @@ Path MftIndex::fullPath(size_t recordIndex) const
     return path;
 }
 
-std::vector<size_t> MftIndex::search(std::wstring_view query, size_t maxHits) const
+namespace {
+wchar_t fold(wchar_t c)
 {
-    std::vector<size_t> hits;
-    if (query.empty() || maxHits == 0) {
-        return hits;
-    }
+    if (c >= L'A' && c <= L'Z') return static_cast<wchar_t>(c + 32);
+    return c < 128 ? c : static_cast<wchar_t>(std::towlower(c));
+}
+}
 
+void MftIndex::visit(std::wstring_view query, const std::atomic_bool& cancelled,
+                     const std::function<bool(size_t)>& visitor) const
+{
     std::wstring needle(query);
-    for (wchar_t& c : needle) {
-        c = static_cast<wchar_t>(std::towlower(c));
-    }
-
-    std::wstring buffer;
-    for (size_t i = 0; i < records_.size(); ++i) {
-        const std::wstring& name = records_[i].name;
-        if (name.size() < needle.size()) {
+    for (auto& c : needle) c = fold(c);
+    for (size_t i = 0; i < records_.size() && !cancelled.load(); ++i) {
+        const auto& name = records_[i].name;
+        if (needle.empty()) {
+            if (!visitor(i)) break;
             continue;
         }
-        buffer.assign(name);
-        for (wchar_t& c : buffer) {
-            c = static_cast<wchar_t>(std::towlower(c));
-        }
-        if (buffer.find(needle) != std::wstring::npos) {
-            hits.push_back(i);
-            if (hits.size() >= maxHits) {
+        if (name.size() < needle.size()) continue;
+        for (size_t j = 0; j <= name.size() - needle.size(); ++j) {
+            if (fold(name[j]) != needle.front()) continue;
+            size_t k = 1;
+            while (k < needle.size() && fold(name[j + k]) == needle[k]) ++k;
+            if (k == needle.size()) {
+                if (!visitor(i)) return;
                 break;
             }
         }
     }
+}
+
+std::vector<size_t> MftIndex::search(std::wstring_view query, size_t maxHits) const
+{
+    std::vector<size_t> hits;
+    if (query.empty() || !maxHits) return hits;
+    const std::atomic_bool cancelled{false};
+    visit(query, cancelled, [&](size_t i) {
+        hits.push_back(i);
+        return hits.size() < maxHits;
+    });
     return hits;
 }
 

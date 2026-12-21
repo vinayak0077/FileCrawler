@@ -16,8 +16,9 @@
 #include "core/op_job.hpp"
 #include "core/path.hpp"
 #include "core/result.hpp"
-#include "core/search.hpp"
+#include "core/search_dispatch.hpp"
 #include "core/tab.hpp"
+#include "core/workspace_state.hpp"
 #include "platform/folder_watcher.hpp"
 #include "platform/mft_search.hpp"
 #include "ui/main_window.hpp"
@@ -43,6 +44,17 @@ private:
     struct RunningOp {
         FileOp op;
         OpJob job;
+        bool preview = false;
+        size_t serial = 0;
+        Collision collision{};
+        Path conflictPath;
+        Choice answer;
+        bool answered = false;
+        std::wstring title;
+        bool submitted = false;
+        size_t skipped = 0;
+        size_t load = 0;
+        size_t search = 0;
     };
 
     // Asynchronous. onLoaded / onFailed run on the UI thread, only if the load is still the latest.
@@ -70,6 +82,8 @@ private:
     void showBinMenu(POINT screen, const FileEntry* entry);     // Recycle Bin view only
     void binCommand(FileOpKind kind, bool all);                 // Restore / Purge; all = whole bin
     void showError(const std::wstring& message, unsigned long win32 = 0);
+    std::wstring activeError_;
+    std::wstring pendingError_;
     void updateNavigationState();
     void updateCommandState();
     void toggleTheme();
@@ -78,7 +92,16 @@ private:
     void closeTab(size_t index);
     void selectTab(size_t index);
     void nextTab();
-    void saveActiveSort();
+    void rememberPage();
+    void applyPage(Tab& tab);
+    void initializeDefaults(Tab& tab);
+    void captureWorkspace();
+    void startWorkspace(const Path& requested, int showCommand);
+    WorkspaceState workspace_;
+    SortSpec defaultSort_{}, defaultDownloads_{};
+    int defaultView_ = -1;
+    bool restoreSession_ = false;
+    bool captured_ = false;
     void showActiveTab();
     void finishNavigation();
     void refreshTabStrip();
@@ -92,21 +115,23 @@ private:
     void commitRename(const Path& path, const std::wstring& name);
     void newFolder();
     void newFile(bool askName);
-    void runOperation(FileOp op, const wchar_t* text);
+    void beginCreate(bool directory, const std::wstring& initial);
+    void commitCreate(const Path& folder, const std::wstring& name, bool directory);
+    void runOperation(FileOp op, const wchar_t* text, bool preview = false);
     void finishOperation();
     void undoLast();
     void redoLast();
     void dropFiles(std::vector<Path> paths, DWORD effect, const Path& destination);
 
-    void startSearch(const std::wstring& query);
-    void addSearchHits(size_t id, std::vector<FileEntry>* hits);
+    void startSearch(const std::wstring& query, bool committed);
+    void addSearchHits(size_t id);
     void endSearch();
     void cancelSearch();
     void stopSearchWorker();
     std::unique_ptr<SearchEngine> makeSearchEngine(const Path& root);
     std::shared_ptr<platform::MftIndexSlot> indexSlot(wchar_t drive);
     void buildIndex();
-    void finishIndexBuild(WPARAM count, LPARAM failure);
+    void finishIndexBuild(WPARAM count);
     void mapProject(); // runs Project Crawler on the current folder
     void finishProjectMap(LPARAM data);
 
@@ -122,9 +147,15 @@ private:
     FileOp undoOp_; // destination and newName of the last undoable op
     FileOp redo_;   // what Redo replays; empty sources = nothing to redo
     std::unique_ptr<RunningOp> running_;
+    size_t nextSerial_ = 0;
+    bool closing_ = false;
     std::thread worker_;
-    std::unique_ptr<SearchEngine> searchEngine_;
-    std::thread searchWorker_;
+    std::vector<std::wstring> recentQueries_;
+    SearchDispatch searches_;
+    size_t rendered_ = 0;
+    ULONGLONG lastPaint_ = 0;
+    std::unique_ptr<Error> indexFailure_;
+    std::atomic_bool stopIndex_{false};
     Listing searchResults_;
     size_t searchId_ = 0;
     size_t loadId_ = 0;

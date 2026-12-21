@@ -43,18 +43,18 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT hr) override { if (FAILED(hr) && !job_.failure) job_.failure = hr; return S_OK; }
 
-    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return checkCancel(); }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem* item, LPCWSTR) override { return begin(item); }
     HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem* from, LPCWSTR, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
-    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return checkCancel(); }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR) override { return begin(item); }
     HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* from, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
-    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return checkCancel(); }
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return checkCancel(); }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR) override { return begin(item); }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* now) override { return record(hr, nullptr, now); }
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem* item) override { return begin(item); }
     HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* from, HRESULT hr, IShellItem* now) override { return record(hr, from, now); }
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return checkCancel(); }
-    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT hr, IShellItem* now) override { return record(hr, nullptr, now); }
 
     HRESULT STDMETHODCALLTYPE UpdateProgress(UINT total, UINT soFar) override
     {
@@ -62,7 +62,14 @@ public:
             const uint64_t percent = (static_cast<uint64_t>(soFar) * 100) / total;
             const uint32_t clamped = percent > 100 ? 100u : static_cast<uint32_t>(percent);
             job_.percent = clamped;
-            PostMessageW(owner_, WM_FC_PROGRESS, clamped, 0);
+            job_.known = true;
+            if (owner_) {
+                const auto now = GetTickCount64();
+                if (now - lastPost_ >= Transfers::interval) {
+                    PostMessageW(owner_, WM_FC_PROGRESS, clamped, 0);
+                    lastPost_ = now;
+                }
+            }
         }
         return checkCancel();
     }
@@ -74,6 +81,8 @@ private:
     // Never fails the operation. A permanent delete has no resulting item, so it records nothing.
     HRESULT record(HRESULT hr, IShellItem* from, IShellItem* now)
     {
+        if (FAILED(hr) && !job_.failure) job_.failure = hr;
+        if (hr == S_OK) ++job_.completed;
         if (FAILED(hr) || from == nullptr || now == nullptr) {
             return S_OK;
         }
@@ -95,10 +104,21 @@ private:
         return S_OK;
     }
 
+    HRESULT begin(IShellItem* item)
+    {
+        PWSTR text = nullptr;
+        if (item && SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &text)) && text) {
+            try { job_.item(text); } catch (...) {}
+        }
+        CoTaskMemFree(text);
+        return checkCancel();
+    }
     HRESULT checkCancel() const { return job_.cancel.load() ? E_ABORT : S_OK; }
 
     OpJob& job_;
-    HWND owner_;
+    HWND owner_{};
+    ULONGLONG lastPost_{};
+
     std::atomic<ULONG> refs_{1};
 };
 

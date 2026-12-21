@@ -1,5 +1,9 @@
 #include "ui/properties_dialog.hpp"
+#include "ui/form.hpp"
+#include "ui/message_dialog.hpp"
+#include <thread>
 
+#include <objbase.h>
 #include <shellapi.h>
 #include <shlwapi.h>
 
@@ -15,29 +19,8 @@ namespace fc::ui {
 
 namespace {
 
-constexpr UINT kJobDoneMessage = WM_APP + 1;  // WM_FC_JOB_DONE
-constexpr int kRowCount = 8;
-constexpr int kSizeRow = 3;
-constexpr int kFirstValueId = 100;
-constexpr int kReadOnlyId = 200;
-constexpr int kHiddenId = 201;
-constexpr int kRowHeight = 24;
-constexpr int kLabelWidth = 80;
-constexpr int kValueWidth = 340;
-constexpr int kMargin = 12;
-constexpr int kButtonWidth = 80;
-constexpr int kButtonHeight = 26;
-
-const wchar_t* const kLabels[kRowCount] = {L"Name:",     L"Path:",     L"Type:",     L"Size:",
-                                           L"Created:",  L"Modified:", L"Accessed:", L"Attributes:"};
-
-struct State {
-    Path path;
-    bool isDirectory = false;
-    bool editable = false;  // true only when attributes were read and the item is not a reparse point
-    DWORD attributes = 0;
-    platform::FolderSizeJob job;
-};
+constexpr UINT metadataReady = WM_APP + 61, sizeReady = WM_APP + 62, saved = WM_APP + 63;
+const wchar_t* const kLabels[] = {L"Name", L"Path", L"Type", L"Size", L"Created", L"Modified", L"Accessed", L"Attributes"};
 
 std::wstring formatBytes(uint64_t size) {
     wchar_t human[32] = {};
@@ -69,7 +52,9 @@ std::wstring attributesText(DWORD attributes) {
         {FILE_ATTRIBUTE_READONLY, L"Read-only"},     {FILE_ATTRIBUTE_HIDDEN, L"Hidden"},
         {FILE_ATTRIBUTE_SYSTEM, L"System"},          {FILE_ATTRIBUTE_ARCHIVE, L"Archive"},
         {FILE_ATTRIBUTE_COMPRESSED, L"Compressed"},  {FILE_ATTRIBUTE_ENCRYPTED, L"Encrypted"},
-        {FILE_ATTRIBUTE_REPARSE_POINT, L"Reparse point"},
+        {FILE_ATTRIBUTE_REPARSE_POINT, L"Reparse point"}, {FILE_ATTRIBUTE_OFFLINE, L"Offline"},
+        {FILE_ATTRIBUTE_SPARSE_FILE, L"Sparse"}, {FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, L"Not indexed"},
+        {FILE_ATTRIBUTE_TEMPORARY, L"Temporary"},
     };
     std::wstring text;
     for (const Flag& flag : kFlags) {
@@ -77,164 +62,142 @@ std::wstring attributesText(DWORD attributes) {
         if (!text.empty()) text += L", ";
         text += flag.name;
     }
-    return text.empty() ? L"Normal" : text;
+    wchar_t bits[24]{};
+    swprintf_s(bits, L"0x%08lX", attributes);
+    if (attributes == FILE_ATTRIBUTE_NORMAL) return L"Normal";
+    return text.empty() ? std::wstring(bits) : text + L" (" + bits + L")";
 }
 
-void addChild(HWND dlg, const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y,
-              int w, int h, UINT dpi) {
-    auto px = [dpi](int v) { return MulDiv(v, static_cast<int>(dpi), 96); };
-    HWND child = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, px(x), px(y), px(w), px(h),
-                                 dlg, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-                                 GetModuleHandleW(nullptr), nullptr);
-    if (child) SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
-}
+class Properties final : public Form {
+    Path path_;
+    WIN32_FILE_ATTRIBUTE_DATA data_{};
+    SHFILEINFOW type_{};
+    DWORD error_{};
+    std::thread io_;
+    platform::FolderSizeJob size_;
+    bool editable_ = false, saving_ = false;
 
-void initDialog(HWND dlg, State& state) {
-    const UINT dpi = GetDpiForWindow(dlg);
-    const Path& path = state.path;
-
-    // shortcut: one GetFileAttributesExW on the UI thread; a slow network path can stall here.
-    WIN32_FILE_ATTRIBUTE_DATA data{};
-    const bool found = GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data) != 0;
-    const wchar_t* leaf = PathFindFileNameW(path.c_str());
-
-    std::wstring values[kRowCount];
-    values[0] = (*leaf != L'\0') ? leaf : path;
-    values[1] = path;
-    if (found) {
-        state.isDirectory = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        state.attributes = data.dwFileAttributes;
-        // Reparse points are left read-only: SetFileAttributesW may act on the link target.
-        state.editable = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0;
-        SHFILEINFOW info{};
-        SHGetFileInfoW(path.c_str(), data.dwFileAttributes, &info, sizeof(info),
-                       SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
-        values[2] = info.szTypeName;
-        const uint64_t size = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-        values[3] = state.isDirectory ? L"Calculating..." : formatBytes(size);
-        values[4] = formatTime(data.ftCreationTime);
-        values[5] = formatTime(data.ftLastWriteTime);
-        values[6] = formatTime(data.ftLastAccessTime);
-        values[7] = attributesText(data.dwFileAttributes);
-    } else {
-        values[2] = values[3] = values[4] = values[5] = values[6] = values[7] = L"Unavailable";
+    void value(int index, const Path& text)
+    {
+        SetDlgItemTextW(dlg, 100 + index, text.c_str());
     }
-
-    const int valueX = kMargin + kLabelWidth + 8;
-    for (int i = 0; i < kRowCount; ++i) {
-        const int y = kMargin + i * kRowHeight;
-        addChild(dlg, L"STATIC", kLabels[i], SS_LEFT | SS_NOPREFIX, 0, kMargin, y, kLabelWidth, 20, dpi);
-        const DWORD style = SS_NOPREFIX | (i == 1 ? SS_PATHELLIPSIS : SS_ENDELLIPSIS);
-        addChild(dlg, L"STATIC", values[i].c_str(), style, kFirstValueId + i, valueX, y, kValueWidth, 20,
-                 dpi);
-    }
-
-    const int checkY = kMargin + kRowCount * kRowHeight + 4;
-    addChild(dlg, L"BUTTON", L"Read-only", WS_TABSTOP | BS_AUTOCHECKBOX, kReadOnlyId, valueX, checkY, 120,
-             20, dpi);
-    addChild(dlg, L"BUTTON", L"Hidden", WS_TABSTOP | BS_AUTOCHECKBOX, kHiddenId, valueX + 130, checkY, 120,
-             20, dpi);
-    CheckDlgButton(dlg, kReadOnlyId, (state.attributes & FILE_ATTRIBUTE_READONLY) ? BST_CHECKED : BST_UNCHECKED);
-    CheckDlgButton(dlg, kHiddenId, (state.attributes & FILE_ATTRIBUTE_HIDDEN) ? BST_CHECKED : BST_UNCHECKED);
-    if (!state.editable) {
-        EnableWindow(GetDlgItem(dlg, kReadOnlyId), FALSE);
-        EnableWindow(GetDlgItem(dlg, kHiddenId), FALSE);
-    }
-
-    const int clientW = kMargin * 2 + kLabelWidth + 8 + kValueWidth;
-    const int buttonY = checkY + kRowHeight + 4;
-    const int clientH = buttonY + kButtonHeight + kMargin;
-    addChild(dlg, L"BUTTON", L"OK", WS_TABSTOP | BS_DEFPUSHBUTTON, IDOK,
-             clientW - kMargin - 2 * kButtonWidth - 8, buttonY, kButtonWidth, kButtonHeight, dpi);
-    addChild(dlg, L"BUTTON", L"Cancel", WS_TABSTOP | BS_PUSHBUTTON, IDCANCEL, clientW - kMargin - kButtonWidth,
-             buttonY, kButtonWidth, kButtonHeight, dpi);
-
-    RECT rc{0, 0, MulDiv(clientW, static_cast<int>(dpi), 96), MulDiv(clientH, static_cast<int>(dpi), 96)};
-    AdjustWindowRectExForDpi(&rc, static_cast<DWORD>(GetWindowLongW(dlg, GWL_STYLE)), FALSE,
-                             static_cast<DWORD>(GetWindowLongW(dlg, GWL_EXSTYLE)), dpi);
-    const int w = rc.right - rc.left;
-    const int h = rc.bottom - rc.top;
-    RECT area{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
-    if (HWND owner = GetWindow(dlg, GW_OWNER)) GetWindowRect(owner, &area);
-    SetWindowPos(dlg, nullptr, (area.left + area.right - w) / 2, (area.top + area.bottom - h) / 2, w, h,
-                 SWP_NOZORDER | SWP_NOACTIVATE);
-
-    if (state.isDirectory) state.job.start(path, dlg, kJobDoneMessage);
-}
-
-// Returns false (and keeps the dialog open) if the write fails.
-bool applyAttributes(HWND dlg, const State& state) {
-    if (!state.editable) return true;
-    DWORD attrs = state.attributes;
-    auto apply = [&](int id, DWORD bit) {
-        if (IsDlgButtonChecked(dlg, id) == BST_CHECKED) {
-            attrs |= bit;
-        } else {
-            attrs &= ~bit;
+    void build() override
+    {
+        for (int i = 0; i < 8; ++i) {
+            add(L"STATIC", kLabels[i], 0, 16, 16 + i * 28, 88, 22);
+            add(L"EDIT", L"", 100 + i, 108, 16 + i * 28, 372, 22, WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY);
         }
-    };
-    apply(kReadOnlyId, FILE_ATTRIBUTE_READONLY);
-    apply(kHiddenId, FILE_ATTRIBUTE_HIDDEN);
-    if (attrs == state.attributes) return true;
-    if (SetFileAttributesW(state.path.c_str(), attrs != 0 ? attrs : FILE_ATTRIBUTE_NORMAL)) return true;
-    MessageBoxW(dlg, L"Could not change the attributes.", L"Properties", MB_OK | MB_ICONWARNING);
-    return false;
-}
-
-INT_PTR CALLBACK dialogProc(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    switch (msg) {
-    case WM_INITDIALOG:
-        SetWindowLongPtrW(dlg, DWLP_USER, lp);
-        initDialog(dlg, *reinterpret_cast<State*>(lp));
-        return TRUE;
-    case WM_COMMAND:
-        if (LOWORD(wp) == IDOK) {
-            const auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(dlg, DWLP_USER));
-            if (state && !applyAttributes(dlg, *state)) return TRUE;
-            EndDialog(dlg, 0);
-            return TRUE;
-        }
-        if (LOWORD(wp) == IDCANCEL) {
-            EndDialog(dlg, 0);
-            return TRUE;
-        }
-        return FALSE;
-    case kJobDoneMessage: {
-        const std::unique_ptr<uint64_t> total(reinterpret_cast<uint64_t*>(lp));
-        SetDlgItemTextW(dlg, kFirstValueId + kSizeRow, formatBytes(*total).c_str());
-        return TRUE;
+        const auto leaf = path_.substr(path_.find_last_of(L"\\/") + 1);
+        value(0, leaf.empty() ? path_ : leaf);
+        value(1, path_);
+        value(3, L"Reading...");
+        add(L"BUTTON", L"Read-only", 200, 108, 240, 120, 24, WS_DISABLED | WS_TABSTOP | BS_AUTOCHECKBOX);
+        add(L"BUTTON", L"Hidden", 201, 240, 240, 120, 24, WS_DISABLED | WS_TABSTOP | BS_AUTOCHECKBOX);
+        button(L"OK", IDOK, 288, 278, 92, true);
+        button(L"Cancel", IDCANCEL, 388, 278, 92);
+        io_ = std::thread([this] {
+            if (!GetFileAttributesExW(path_.c_str(), GetFileExInfoStandard, &data_)) error_ = GetLastError();
+            if (!error_) {
+                const auto hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                SHGetFileInfoW(path_.c_str(), data_.dwFileAttributes, &type_, sizeof(type_),
+                               SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES);
+                if (SUCCEEDED(hr)) CoUninitialize();
+            }
+            PostMessageW(dlg, metadataReady, 0, 0);
+        });
     }
-    case WM_DESTROY: {
-        auto* state = reinterpret_cast<State*>(GetWindowLongPtrW(dlg, DWLP_USER));
-        if (state) state->job.stop();
-        MSG pending{};
-        while (PeekMessageW(&pending, dlg, kJobDoneMessage, kJobDoneMessage, PM_REMOVE)) {
-            delete reinterpret_cast<uint64_t*>(pending.lParam);
+    void closing() override
+    {
+        if (io_.joinable()) {
+            CancelSynchronousIo(io_.native_handle());
+            io_.join();
         }
-        return FALSE;
+        size_.stop();
     }
-    default:
-        return FALSE;
+    void populate()
+    {
+        if (error_) {
+            for (int i = 2; i < 8; ++i) value(i, L"Unavailable");
+            value(7, L"Cannot read attributes (error " + std::to_wstring(error_) + L")");
+            return;
+        }
+        const DWORD a = data_.dwFileAttributes;
+        const bool dir = (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        editable_ = !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+        value(2, type_.szTypeName[0] ? type_.szTypeName : dir ? L"Folder" : L"File");
+        if (!dir) value(3, formatBytes((static_cast<uint64_t>(data_.nFileSizeHigh) << 32) | data_.nFileSizeLow));
+        else if (!editable_) value(3, L"Link target not followed");
+        else {
+            value(3, L"Calculating...");
+            size_.start(path_, dlg, sizeReady);
+        }
+        value(4, formatTime(data_.ftCreationTime));
+        value(5, formatTime(data_.ftLastWriteTime));
+        value(6, formatTime(data_.ftLastAccessTime));
+        value(7, attributesText(a));
+        CheckDlgButton(dlg, 200, (a & FILE_ATTRIBUTE_READONLY) ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dlg, 201, (a & FILE_ATTRIBUTE_HIDDEN) ? BST_CHECKED : BST_UNCHECKED);
+        for (int id : {200, 201}) EnableWindow(GetDlgItem(dlg, id), editable_);
     }
+    void save()
+    {
+        if (saving_) return;
+        constexpr DWORD mask = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN;
+        const DWORD selected = (IsDlgButtonChecked(dlg, 200) == BST_CHECKED ? FILE_ATTRIBUTE_READONLY : 0) |
+                               (IsDlgButtonChecked(dlg, 201) == BST_CHECKED ? FILE_ATTRIBUTE_HIDDEN : 0);
+        if (!editable_ || (data_.dwFileAttributes & mask) == selected) { EndDialog(dlg, IDOK); return; }
+        saving_ = true;
+        for (int id : {200, 201, IDOK, IDCANCEL}) EnableWindow(GetDlgItem(dlg, id), FALSE);
+        io_ = std::thread([this, selected] {
+            error_ = 0;
+            HANDLE file = CreateFileW(path_.c_str(), FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+            if (file == INVALID_HANDLE_VALUE) error_ = GetLastError();
+            else {
+                FILE_BASIC_INFO current{};
+                if (!GetFileInformationByHandleEx(file, FileBasicInfo, &current, sizeof(current))) error_ = GetLastError();
+                else if (current.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) error_ = ERROR_ACCESS_DENIED;
+                else {
+                    FILE_BASIC_INFO changed{};
+                    changed.FileAttributes = (current.FileAttributes & ~(mask | FILE_ATTRIBUTE_NORMAL)) | selected;
+                    if (!changed.FileAttributes) changed.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+                    if (!SetFileInformationByHandle(file, FileBasicInfo, &changed, sizeof(changed))) error_ = GetLastError();
+                }
+                CloseHandle(file);
+            }
+            PostMessageW(dlg, saved, 0, 0);
+        });
+    }
+    bool event(UINT msg, WPARAM wp, LPARAM) override
+    {
+        if (msg == metadataReady) { io_.join(); populate(); }
+        else if (msg == sizeReady) {
+            size_.stop();
+            auto text = formatBytes(size_.bytes);
+            if (size_.links) text += L"  (links skipped: " + std::to_wstring(size_.links) + L")";
+            if (size_.error) text = L"Partial (error " + std::to_wstring(size_.error) + L")  " + text;
+            value(3, text);
+        } else if (msg == saved) {
+            io_.join();
+            saving_ = false;
+            if (!error_) EndDialog(dlg, IDOK);
+            else {
+                for (int id : {200, 201, IDOK, IDCANCEL}) EnableWindow(GetDlgItem(dlg, id), TRUE);
+                MessageDialog::show(dlg, L"Could not change attributes (error " + std::to_wstring(error_) + L").", theme, true);
+            }
+        } else if (msg == WM_COMMAND && LOWORD(wp) == IDOK) save();
+        else return false;
+        return true;
+    }
+public:
+    Properties(const Theme& t, Path path) : Form(t), path_(std::move(path)) {}
+    ~Properties() override { closing(); }
+};
+} // namespace
+
+void PropertiesDialog::show(HWND owner, const Path& path, const Theme& theme)
+{
+    Properties(theme, path).run(owner, L"Properties", 496, 324, IDOK);
 }
-
-}  // namespace
-
-void PropertiesDialog::show(HWND owner, const Path& path) {
-    State state;
-    state.path = path;
-
-    alignas(DWORD) unsigned char buffer[96] = {};
-    auto* tmpl = reinterpret_cast<DLGTEMPLATE*>(buffer);
-    tmpl->style = DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU;
-    tmpl->cx = 10;
-    tmpl->cy = 10;
-    // Layout after the header: menu (WORD), class (WORD), then the title.
-    auto* title = reinterpret_cast<wchar_t*>(buffer + sizeof(DLGTEMPLATE) + 2 * sizeof(WORD));
-    wcscpy_s(title, 16, L"Properties");
-
-    DialogBoxIndirectParamW(GetModuleHandleW(nullptr), tmpl, owner, dialogProc,
-                            reinterpret_cast<LPARAM>(&state));
-}
-
-}  // namespace fc::ui
+} // namespace fc::ui

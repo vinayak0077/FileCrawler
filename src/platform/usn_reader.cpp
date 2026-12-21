@@ -40,7 +40,7 @@ bool UsnReader::isElevated()
     return ok && elevation.TokenIsElevated != 0;
 }
 
-Result<MftIndex> UsnReader::readVolume(wchar_t driveLetter)
+Result<MftIndex> UsnReader::readVolume(wchar_t driveLetter, const std::atomic_bool* stop)
 {
     const wchar_t drive = static_cast<wchar_t>(std::towupper(driveLetter));
     if (drive < L'A' || drive > L'Z') {
@@ -84,6 +84,7 @@ Result<MftIndex> UsnReader::readVolume(wchar_t driveLetter)
     std::vector<BYTE> buffer(kBufferBytes);
 
     for (;;) {
+        if (stop && stop->load()) return Fail(ErrorCode::Cancelled, L"Index build cancelled");
         bytes = 0;
         if (!DeviceIoControl(volume.handle, FSCTL_ENUM_USN_DATA, &request, sizeof(request), buffer.data(),
                              static_cast<DWORD>(buffer.size()), &bytes, nullptr)) {
@@ -100,11 +101,15 @@ Result<MftIndex> UsnReader::readVolume(wchar_t driveLetter)
 
         DWORD offset = static_cast<DWORD>(sizeof(USN));
         while (offset < bytes) {
+            if (bytes - offset < offsetof(USN_RECORD_V2, FileName))
+                return Fail(ErrorCode::IoError, L"Truncated volume record");
             const auto* usn = reinterpret_cast<const USN_RECORD_V2*>(buffer.data() + offset);
-            if (usn->RecordLength == 0) {
-                break;
-            }
-            if (usn->MajorVersion == 2) {
+            if (usn->MajorVersion != 2 || usn->RecordLength > bytes - offset ||
+                usn->RecordLength % 8 || usn->FileNameOffset < offsetof(USN_RECORD_V2, FileName) ||
+                usn->FileNameOffset % 2 || usn->FileNameLength % 2 ||
+                DWORD(usn->FileNameOffset) + usn->FileNameLength > usn->RecordLength)
+                return Fail(ErrorCode::IoError, L"Invalid volume record");
+            {
                 const auto* name = reinterpret_cast<const wchar_t*>(buffer.data() + offset + usn->FileNameOffset);
                 MftRecord record;
                 record.ref = usn->FileReferenceNumber;

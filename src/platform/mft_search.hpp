@@ -17,7 +17,7 @@ class MftIndexSlot {
 public:
     explicit MftIndexSlot(wchar_t drive) : drive_(drive) {}
 
-    std::shared_ptr<const MftIndex> get();
+    std::shared_ptr<const MftIndex> get(const std::atomic_bool* cancel = nullptr);
     void set(std::shared_ptr<const MftIndex> index);
     bool ready() const { return ready_.load(); }   // never blocks
 
@@ -39,7 +39,7 @@ public:
 
     static Path cachePath(wchar_t drive);      // %LOCALAPPDATA%\FileCrawler\mft_X.fcmft
     static bool hasCache(wchar_t drive);
-    static Result<void> saveCache(const MftIndex& index);
+    static Result<void> saveCache(const MftIndex& index, const std::atomic_bool* stop = nullptr);
 
 private:
     std::shared_ptr<MftIndexSlot> slot_;

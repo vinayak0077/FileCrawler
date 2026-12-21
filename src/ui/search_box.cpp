@@ -103,6 +103,7 @@ Result<void> SearchBox::create(HWND parent, HINSTANCE instance) {
                            reinterpret_cast<DWORD_PTR>(this))) {
         return Fail(ErrorCode::IoError, L"Could not subclass the search box.");
     }
+    SendMessageW(hwnd_, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(kPlaceholder));
     dpi_ = static_cast<int>(GetDpiForWindow(parent));
     if (dpi_ <= 0) dpi_ = 96;
     applyStyle();
@@ -140,9 +141,29 @@ std::wstring SearchBox::text() const {
     return std::wstring(buffer.data(), static_cast<size_t>(copied));
 }
 
+void SearchBox::stopTimer() {
+    if (timer_) KillTimer(frame_, timer_);
+    timer_ = 0;
+}
+
+void SearchBox::changed() {
+    stopTimer();
+    if (clearing_ || composing_) return;
+    if (onChanged) onChanged();
+    if (!GetWindowTextLengthW(hwnd_)) {
+        if (onLive) onLive({});
+    } else if (onLive) {
+        timer_ = SetTimer(frame_, ++sequence_, 160, nullptr);
+        if (!timer_) onLive(text());
+    }
+}
+
 void SearchBox::clear() {
-    if (hwnd_ != nullptr) {
+    stopTimer();
+    if (hwnd_ != nullptr && GetWindowTextLengthW(hwnd_)) {
+        clearing_ = true;
         SetWindowTextW(hwnd_, L"");
+        clearing_ = false;
     }
 }
 
@@ -270,8 +291,15 @@ LRESULT SearchBox::onFrameMessage(UINT message, WPARAM wParam, LPARAM lParam) {
             SetBkColor(dc, theme_.surfaceRaised);
             return reinterpret_cast<LRESULT>(brush_);
         }
+        case WM_TIMER:
+            if (timer_ && wParam == timer_) {
+                stopTimer();
+                if (!composing_ && onLive) onLive(text());
+            }
+            return 0;
         case WM_COMMAND:
             if (HIWORD(wParam) == EN_CHANGE && reinterpret_cast<HWND>(lParam) == hwnd_) {
+                changed();
                 if (!closeVisible()) hot_ = false;
                 InvalidateRect(frame_, &closeRect_, FALSE);
             }
@@ -306,6 +334,7 @@ LRESULT SearchBox::onFrameMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                 InvalidateRect(frame_, &closeRect_, FALSE);
                 if (inside) {
                     clear();
+                    if (onLive) onLive({});
                     SetFocus(hwnd_);
                 }
             }
@@ -330,8 +359,25 @@ LRESULT CALLBACK SearchBox::subclassProc(HWND hwnd, UINT message, WPARAM wParam,
                                          UINT_PTR, DWORD_PTR refData) {
     auto* self = reinterpret_cast<SearchBox*>(refData);
     switch (message) {
+        case WM_IME_STARTCOMPOSITION:
+            self->composing_ = true;
+            self->stopTimer();
+            if (self->onChanged) self->onChanged();
+            break;
+        case WM_IME_ENDCOMPOSITION: {
+            const auto result = DefSubclassProc(hwnd, message, wParam, lParam);
+            self->composing_ = false;
+            self->changed();
+            return result;
+        }
         case WM_KEYDOWN:
+            if (self->composing_) break;
+            if (wParam == 'A' && GetKeyState(VK_CONTROL) < 0) {
+                SendMessageW(hwnd, EM_SETSEL, 0, -1);
+                return 0;
+            }
             if (wParam == VK_RETURN) {
+                self->stopTimer();
                 const std::wstring query = self->text();
                 if (!query.empty() && self->onSearch) {
                     self->onSearch(query);
@@ -347,6 +393,7 @@ LRESULT CALLBACK SearchBox::subclassProc(HWND hwnd, UINT message, WPARAM wParam,
             }
             break;
         case WM_CHAR:
+            if (self->composing_) break;
             if (wParam == VK_RETURN || wParam == VK_ESCAPE) {
                 return 0;
             }

@@ -1,32 +1,24 @@
 #pragma once
-
 #include <windows.h>
-
 #include <atomic>
 #include <thread>
-
+#include <cstdint>
 #include "core/path.hpp"
 
 namespace fc::platform {
 
-// Sums file sizes under a folder on a worker thread. On completion it posts `message` to
-// `target` with lParam = a heap-allocated uint64_t total; the receiver deletes it.
-// Nothing is posted if the job is stopped first.
+// The worker owns its result until stop() joins it. Messages never own heap memory.
 class FolderSizeJob {
 public:
-    FolderSizeJob() = default;
-    ~FolderSizeJob();
-    FolderSizeJob(const FolderSizeJob&) = delete;
-    FolderSizeJob& operator=(const FolderSizeJob&) = delete;
-
+    ~FolderSizeJob() { stop(); }
     void start(Path folder, HWND target, UINT message);
     void stop();
-
+    uint64_t bytes = 0;
+    size_t inaccessible = 0, links = 0;
+    DWORD error = 0;
 private:
-    void run(Path folder, HWND target, UINT message);
-
     std::thread thread_;
     std::atomic<bool> cancel_{false};
 };
 
-}  // namespace fc::platform
+} // namespace fc::platform

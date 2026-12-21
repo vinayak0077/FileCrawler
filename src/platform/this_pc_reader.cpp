@@ -11,12 +11,16 @@ namespace fc::platform {
 fc::Result<fc::Listing> readThisPc()
 {
     // Thread-scoped: an empty reader or disc fails at once instead of raising an "insert a disk" dialog.
-    DWORD oldMode = 0;
-    SetThreadErrorMode(SEM_FAILCRITICALERRORS, &oldMode);
+    struct ErrorMode {
+        DWORD previous = 0;
+        bool changed = SetThreadErrorMode(SEM_FAILCRITICALERRORS, &previous) != FALSE;
+        ~ErrorMode() { if (changed) SetThreadErrorMode(previous, nullptr); }
+    } mode;
 
     fc::Listing listing;
     listing.folder = kThisPcPath;
     const DWORD mask = GetLogicalDrives();
+    if (!mask) return Fail(ErrorCode::IoError, L"Cannot enumerate drives", GetLastError());
     for (int i = 0; i < 26; ++i) {
         if (!(mask & (1u << i))) {
             continue;
@@ -57,7 +61,6 @@ fc::Result<fc::Listing> readThisPc()
         entry.name += L":)";
         listing.entries.push_back(std::move(entry));
     }
-    SetThreadErrorMode(oldMode, nullptr);
     return Ok(std::move(listing));
 }
 

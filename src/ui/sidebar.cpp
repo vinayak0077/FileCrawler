@@ -2,6 +2,7 @@
 
 #include "ui/icon_pack.hpp"
 
+#include <commctrl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 
@@ -128,10 +129,73 @@ Result<void> Sidebar::create(HWND parent, HINSTANCE instance)
     hwnd_ = CreateWindowExW(0, kClassName, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
                             0, 0, 0, 0, parent, nullptr, instance, this);
     if (!hwnd_) {
-        // TODO: swap ErrorCode{} for the real enumerator from core/error.hpp.
-        return Fail(ErrorCode{}, L"Sidebar window creation failed", GetLastError());
+        return Fail(ErrorCode::IoError, L"Sidebar window creation failed", GetLastError());
+    }
+    tip_ = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr,
+        WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX, 0, 0, 0, 0, hwnd_, nullptr, instance, nullptr);
+    if (tip_) {
+        TOOLINFOW tool{sizeof(tool)};
+        tool.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+        tool.hwnd = hwnd_;
+        tool.uId = reinterpret_cast<UINT_PTR>(hwnd_);
+        tool.lpszText = tipText_.data();
+        SendMessageW(tip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tool));
+        // Use the app palette even with visual styles enabled.
+        SendMessageW(tip_, TTM_SETWINDOWTHEME, 0, reinterpret_cast<LPARAM>(L""));
+        setTheme(theme_);
     }
     return Ok();
+}
+
+void Sidebar::updateTip()
+{
+    if (!tip_) return;
+    TOOLINFOW tool{sizeof(tool)};
+    tool.hwnd = hwnd_;
+    tool.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+    tool.uId = reinterpret_cast<UINT_PTR>(hwnd_);
+    SendMessageW(tip_, TTM_TRACKACTIVATE, FALSE, reinterpret_cast<LPARAM>(&tool));
+    tipText_.clear();
+    if (compact_ && hot_ >= 0 && hot_ < rowCount() && !isHeaderRow(hot_)) {
+        if (hot_ < static_cast<int>(knownCount_)) tipText_ = items_[hot_].label;
+        else if (hot_ < static_cast<int>(items_.size())) tipText_ = pathOfRow(hot_);
+        else tipText_ = drives_[hot_ - items_.size()].label;
+    }
+    if (tipText_.empty()) return;
+    tool.lpszText = tipText_.data();
+    SendMessageW(tip_, TTM_UPDATETIPTEXTW, 0, reinterpret_cast<LPARAM>(&tool));
+    SendMessageW(tip_, TTM_SETMAXTIPWIDTH, 0, MulDiv(440, dpi_, 96));
+    TRACKMOUSEEVENT hover{sizeof(hover), TME_HOVER, hwnd_, 250};
+    TrackMouseEvent(&hover);
+}
+
+void Sidebar::updateShape()
+{
+    if (!hwnd_) return;
+    RECT c{};
+    GetClientRect(hwnd_, &c);
+    if (shapeWidth_ == c.right && shapeHeight_ == c.bottom && shapeDpi_ == dpi_) return;
+    shapeWidth_ = c.right;
+    shapeHeight_ = c.bottom;
+    shapeDpi_ = dpi_;
+    const int d = MulDiv(28, dpi_, 96);
+    HRGN shape = compact_ ? CreateRoundRectRgn(0, 0, c.right + 1, c.bottom + 1, d, d) : nullptr;
+    if (!SetWindowRgn(hwnd_, shape, TRUE) && shape) DeleteObject(shape);
+}
+
+void Sidebar::setCompact(bool compact)
+{
+    if (compact_ == compact) return;
+    compact_ = compact;
+    shapeWidth_ = -1;
+    updateShape();
+    updateSelection();
+    focus_ = selected_ >= 0 ? selected_ : (rowCount() > 1 ? 1 : -1);
+    hot_ = pressed_ = -1;
+    updateTip();
+    setScroll(scrollY_);
+    if (selected_ >= 0) ensureVisible(selected_);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
 void Sidebar::setBounds(const RECT& b)
@@ -142,6 +206,10 @@ void Sidebar::setBounds(const RECT& b)
 void Sidebar::setTheme(const Theme& theme)
 {
     theme_ = theme;
+    if (tip_) {
+        SendMessageW(tip_, TTM_SETTIPBKCOLOR, theme_.surfaceRaised, 0);
+        SendMessageW(tip_, TTM_SETTIPTEXTCOLOR, theme_.text, 0);
+    }
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
@@ -151,6 +219,7 @@ void Sidebar::setDpi(int dpi)
     metrics_ = scaledMetrics(dpi_);
     updateFonts();
     reloadIcons();
+    updateShape();
     setScroll(scrollY_);
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -158,10 +227,8 @@ void Sidebar::setDpi(int dpi)
 void Sidebar::setCurrentPath(const fc::Path& path)
 {
     currentPath_ = path;
-    const size_t rowsBefore = tree_.rows().size();
-    updateSelection(); // may expand the tree down to `path`
-    if (tree_.rows().size() != rowsBefore) hot_ = pressed_ = -1;
-    if (selected_ >= static_cast<int>(items_.size())) focus_ = selected_;
+    updateSelection();
+    if (selected_ >= 0) focus_ = selected_;
     if (focus_ >= rowCount()) focus_ = rowCount() > 1 ? 1 : -1;
     if (hwnd_) {
         setScroll(scrollY_);
@@ -176,8 +243,9 @@ void Sidebar::refreshDrives()
     items_.resize(quickCount_);
     appendDrives(); // rebuilds the tree roots, so expanded folders collapse
     hot_ = pressed_ = -1;
+    updateTip();
     if (focus_ >= rowCount()) focus_ = rowCount() > 1 ? 1 : -1;
-    updateSelection(); // re-expands the path to the current folder
+    updateSelection();
     setScroll(scrollY_);
     if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
 }
@@ -231,6 +299,7 @@ void Sidebar::rebuildPins()
     quickCount_ = items_.size();
     items_.push_back({true, L"DRIVES", {}, nullptr}); // drives and their tree stay as they are
     hot_ = pressed_ = -1;
+    updateTip();
     focus_ = items_.size() > 1 ? 1 : -1;
     updateSelection();
     setScroll(scrollY_);
@@ -280,7 +349,7 @@ void Sidebar::updateFonts()
     if (uiFont_) DeleteObject(uiFont_);
     if (headerFont_) DeleteObject(headerFont_);
     uiFont_ = createUiFont(dpi_);
-    headerFont_ = CreateFontW(-MulDiv(12, dpi_, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    headerFont_ = CreateFontW(-MulDiv(13, dpi_, 96), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Variable Text");
 }
@@ -394,6 +463,19 @@ void Sidebar::updateSelection()
         return false;
     };
     if (!navFromTree_ && matchItems()) return;
+    if (compact_) {
+        // Prefer exact pins and known folders, then mark the containing drive.
+        if (currentPath_.size() >= 2 && currentPath_[1] == L':') {
+            for (size_t i = 0; i < drives_.size(); ++i) {
+                if (CompareStringOrdinal(&drives_[i].letter, 1, currentPath_.c_str(), 1, TRUE) == CSTR_EQUAL) {
+                    selected_ = static_cast<int>(items_.size() + i);
+                    return;
+                }
+            }
+        }
+        if (navFromTree_) matchItems();
+        return;
+    }
     if (!currentPath_.empty()) {
         // Select the row only if it is already visible. The tree no longer expands itself to follow the
         // current folder; the user opens branches with the chevron or the arrow keys.
@@ -412,13 +494,13 @@ RECT Sidebar::rowRect(int index) const
 {
     RECT c{};
     GetClientRect(hwnd_, &c);
-    const int top = metrics_.padding + index * metrics_.sidebarItemHeight - scrollY_;
+    const int top = topPadding() + index * metrics_.sidebarItemHeight - scrollY_;
     return {0, top, c.right, top + metrics_.sidebarItemHeight};
 }
 
 int Sidebar::hitTest(int, int y) const
 {
-    const int rel = y + scrollY_ - metrics_.padding;
+    const int rel = y + scrollY_ - topPadding();
     if (rel < 0) return -1;
     const int i = rel / metrics_.sidebarItemHeight;
     return (i < rowCount() && !isHeaderRow(i)) ? i : -1;
@@ -428,7 +510,7 @@ int Sidebar::maxScroll() const
 {
     RECT c{};
     GetClientRect(hwnd_, &c);
-    const int content = metrics_.padding * 2 + rowCount() * metrics_.sidebarItemHeight;
+    const int content = metrics_.padding + topPadding() + rowCount() * metrics_.sidebarItemHeight;
     return (std::max)(0, content - static_cast<int>(c.bottom));
 }
 
@@ -463,6 +545,7 @@ void Sidebar::setHot(int index)
     if (index == hot_) return;
     const int old = hot_;
     hot_ = index;
+    updateTip();
     invalidateItem(old);
     invalidateItem(index);
 }
@@ -487,6 +570,7 @@ void Sidebar::focusRow(int index)
 // Right: expand, or step into the first child. Left: collapse, or step to the parent.
 void Sidebar::moveHorizontal(int dir)
 {
+    if (compact_) return;
     const int base = static_cast<int>(items_.size());
     const std::vector<FolderNode>& rows = tree_.rows();
     const int t = focus_ - base;
@@ -513,6 +597,7 @@ void Sidebar::toggleRow(int index)
         shiftAfterToggle(selected_, index, delta, -1);
         shiftAfterToggle(focus_, index, delta, index);
         hot_ = pressed_ = -1;
+        updateTip();
         setScroll(scrollY_);
     }
     RECT r = rowRect(index), c{};
@@ -523,6 +608,7 @@ void Sidebar::toggleRow(int index)
 
 bool Sidebar::onChevron(int index, int x) const
 {
+    if (compact_) return false;
     const int t = index - static_cast<int>(items_.size());
     if (t < 0 || t >= static_cast<int>(tree_.rows().size())) return false;
     const FolderNode& n = tree_.rows()[t];
@@ -534,7 +620,9 @@ bool Sidebar::onChevron(int index, int x) const
 fc::Path Sidebar::pathOfRow(int index) const
 {
     const int base = static_cast<int>(items_.size());
-    return index < base ? items_[index].path : tree_.pathOf(index - base);
+    if (index < base) return items_[index].path;
+    if (compact_) return fc::Path{drives_[index - base].letter, L':', L'\\'};
+    return tree_.pathOf(index - base);
 }
 
 const Sidebar::Drive* Sidebar::driveFor(const std::wstring& root) const
@@ -596,42 +684,65 @@ void Sidebar::paint(HDC dc, const RECT& clip)
     const int base = static_cast<int>(items_.size());
     const std::vector<FolderNode>& nodes = tree_.rows();
     // Only rows that intersect the dirty rect.
-    const int first = (std::max<int>)(0, (clip.top + scrollY_ - m.padding) / m.sidebarItemHeight);
-    const int last = (std::min<int>)(rowCount() - 1, (clip.bottom + scrollY_ - m.padding) / m.sidebarItemHeight);
+    const int first = (std::max<int>)(0, (clip.top + scrollY_ - topPadding()) / m.sidebarItemHeight);
+    const int last = (std::min<int>)(rowCount() - 1, (clip.bottom + scrollY_ - topPadding()) / m.sidebarItemHeight);
     HPEN chevronPen = CreatePen(PS_SOLID, (std::max)(1, dpi_ / 96), theme_.textMuted);
     HGDIOBJ oldPen = SelectObject(dc, chevronPen);
     for (int i = first; i <= last; ++i) {
         const RECT row = rowRect(i);
-        const FolderNode* node = i >= base ? &nodes[i - base] : nullptr;
-        const Item* it = node ? nullptr : &items_[i];
+        const FolderNode* node = !compact_ && i >= base ? &nodes[i - base] : nullptr;
+        const Item* it = i < base ? &items_[i] : nullptr;
         RECT pill{row.left + m.gap, row.top + m.gap / 2, row.right - m.gap, row.bottom - m.gap / 2};
+        if (compact_) {
+            const LONG inset = (row.right - m.sidebarItemHeight) / 2;
+            pill.left = inset;
+            pill.right = row.right - inset;
+        }
         RECT tr{pill.left + m.accentBarWidth + m.padding, row.top, pill.right - m.padding, row.bottom};
         const UINT flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
         if (it && it->isHeader) {
+            if (compact_) {
+                const LONG mid = (row.top + row.bottom) / 2;
+                if (i != 0) fillRect(dc, {m.padding, mid, row.right - m.padding, mid + 1}, theme_.border);
+                continue;
+            }
             SelectObject(dc, headerFont_);
             SetTextColor(dc, theme_.textMuted);
             DrawTextW(dc, it->label.c_str(), -1, &tr, flags);
             continue;
         }
-        if (i == selected_) {
-            fillPill(dc, pill, focused ? theme_.selection : theme_.selectionInactive, m.cornerRadius);
-            const int inset = (pill.bottom - pill.top) / 4;
-            fillRect(dc, {pill.left, pill.top + inset, pill.left + m.accentBarWidth, pill.bottom - inset},
-                     theme_.accent);
+        const bool active = i == selected_;
+        const LONG cy = (row.top + row.bottom) / 2;
+        if (active) {
+            fillPill(dc, pill, blend(theme_.surface, theme_.text, theme_.isDark ? 8 : 10), m.cornerRadius);
+            // A small locator sits outside the compact tile, away from the drive glyph.
+            const LONG x = compact_ ? pill.left / 2 : pill.left + m.gap;
+            const LONG half = m.gap;
+            fillPill(dc, {x, cy - half, x + MulDiv(2, dpi_, 96), cy + half},
+                     theme_.accent, m.focusRingWidth);
         } else if (i == pressed_) {
             fillPill(dc, pill, blend(theme_.hover, theme_.border, 60), m.cornerRadius);
         } else if (i == hot_) {
             fillPill(dc, pill, theme_.hover, m.cornerRadius);
         }
-        if (focused && i == focus_) {
-            outlinePill(dc, pill, theme_.accent, m.focusRingWidth, m.cornerRadius);
+        if (focused && keyboardFocus_ && i == focus_) {
+            outlinePill(dc, pill, theme_.textMuted, m.focusRingWidth, m.cornerRadius);
+        }
+        if (compact_ && i >= base) {
+            // Plain type on the same centre line as the quick-access icons.
+            SelectObject(dc, headerFont_);
+            SetTextColor(dc, active || i == hot_ ? theme_.text : blend(theme_.textMuted, theme_.text, 56));
+            const wchar_t letter = drives_[i - base].letter;
+            RECT bounds = row;
+            DrawTextW(dc, &letter, 1, &bounds, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            continue;
         }
         HICON icon = nullptr;
         const std::wstring* label = nullptr;
         if (node) {
-            tr.left += node->depth * m.iconPixelSize;
+            if (!compact_) tr.left += node->depth * m.iconPixelSize;
             if (node->hasChildren) {
-                const int cx = tr.left + m.iconPixelSize / 2, cy = (row.top + row.bottom) / 2;
+                const LONG cx = tr.left + m.iconPixelSize / 2;
                 const int s = (std::max)(2, m.iconPixelSize / 4);
                 const POINT right[3] = {{cx - s / 2, cy - s}, {cx + s / 2, cy}, {cx - s / 2, cy + s}};
                 const POINT down[3] = {{cx - s, cy - s / 2}, {cx, cy + s / 2}, {cx + s, cy - s / 2}};
@@ -645,9 +756,18 @@ void Sidebar::paint(HDC dc, const RECT& clip)
             icon = it->icon;
             label = &it->label;
         }
+        if (compact_) tr.left = (row.right - m.iconPixelSize) / 2;
         if (icon) {
             DrawIconEx(dc, tr.left, row.top + (m.sidebarItemHeight - m.iconPixelSize) / 2, icon,
                        m.iconPixelSize, m.iconPixelSize, 0, nullptr, DI_NORMAL);
+        }
+        if (compact_) {
+            if (!icon && !label->empty()) {
+                SelectObject(dc, uiFont_);
+                SetTextColor(dc, theme_.text);
+                DrawTextW(dc, label->c_str(), 1, &pill, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            }
+            continue;
         }
         tr.left += m.iconPixelSize + m.padding;
         SelectObject(dc, uiFont_);
@@ -674,6 +794,10 @@ LRESULT CALLBACK Sidebar::wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
 LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
 {
     switch (msg) {
+    case WM_DESTROY:
+        if (tip_ && IsWindow(tip_)) DestroyWindow(tip_);
+        tip_ = nullptr;
+        return 0;
     case WM_ERASEBKGND:
         return 1;
     case WM_PAINT: {
@@ -696,6 +820,8 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         return 0;
     }
     case WM_SIZE:
+        setHot(-1);
+        updateShape();
         setScroll(scrollY_);
         InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
@@ -706,11 +832,27 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         }
         setHot(hitTest(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam))));
         return 0;
+    case WM_MOUSEHOVER:
+        if (tip_ && compact_ && hot_ >= 0 && hot_ < rowCount() && !tipText_.empty() && pressed_ < 0) {
+            const RECT row = rowRect(hot_);
+            POINT point{row.right + metrics_.padding, row.top};
+            ClientToScreen(hwnd_, &point);
+            TOOLINFOW tool{sizeof(tool)};
+            tool.hwnd = hwnd_;
+            tool.uId = reinterpret_cast<UINT_PTR>(hwnd_);
+            tool.uFlags = TTF_IDISHWND | TTF_TRACK | TTF_ABSOLUTE;
+            SendMessageW(tip_, TTM_TRACKPOSITION, 0, MAKELPARAM(point.x, point.y));
+            SendMessageW(tip_, TTM_TRACKACTIVATE, TRUE, reinterpret_cast<LPARAM>(&tool));
+        }
+        return 0;
     case WM_MOUSELEAVE:
         tracking_ = false;
         setHot(-1);
         return 0;
     case WM_LBUTTONDOWN: {
+        keyboardFocus_ = false;
+        invalidateItem(focus_);
+        setHot(-1);
         SetFocus(hwnd_);
         const int x = static_cast<short>(LOWORD(lParam));
         pressed_ = hitTest(x, static_cast<short>(HIWORD(lParam)));
@@ -754,6 +896,10 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
     case WM_GETDLGCODE:
         return DLGC_WANTARROWS;
     case WM_KEYDOWN:
+        if (!keyboardFocus_) {
+            keyboardFocus_ = true;
+            invalidateItem(focus_);
+        }
         if (wParam == VK_UP) { moveFocus(-1); return 0; }
         if (wParam == VK_DOWN) { moveFocus(1); return 0; }
         if (wParam == VK_RETURN) { navigateTo(focus_); return 0; }
@@ -761,6 +907,8 @@ LRESULT Sidebar::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam)
         if (wParam == VK_LEFT) { moveHorizontal(-1); return 0; }
         break;
     case WM_SETFOCUS:
+        keyboardFocus_ = (GetKeyState(VK_LBUTTON) & 0x8000) == 0;
+        [[fallthrough]];
     case WM_KILLFOCUS:
         invalidateItem(focus_);
         invalidateItem(selected_);

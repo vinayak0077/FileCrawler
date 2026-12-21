@@ -8,8 +8,8 @@ namespace fc::platform {
 
 class ThumbnailJob {
 public:
-    // Blocking: call from a worker. Fails with Unsupported when the shell has no thumbnail for the file.
-    // size is the longest side in pixels; the shell keeps the aspect ratio.
+    // Blocking, worker only. WIC for images, Shell for other file types.
+    static Result<ThumbnailImage> image(const Path& path, int size);
     static Result<ThumbnailImage> make(const Path& path, int size);
 };
 

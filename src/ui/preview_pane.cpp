@@ -1,6 +1,7 @@
 #include "ui/preview_pane.hpp"
 
-#include <wincodec.h>
+#include "platform/thumbnail_job.hpp"
+#include <utility>
 #include <wrl/client.h>
 
 #include <shlobj.h>
@@ -28,7 +29,8 @@ namespace fc::ui {
 namespace {
 
 constexpr wchar_t kClassName[] = L"FileCrawler.PreviewPane";
-constexpr UINT kMaxImageSide = 1600;
+constexpr int kMaxImageSide = 1600;
+constexpr UINT kReady = WM_APP + 87;
 constexpr DWORD kMaxTextBytes = 16 * 1024;
 constexpr int kMargin = 12;
 constexpr UINT_PTR kSettleTimer = 1;
@@ -180,6 +182,11 @@ bool initHandler(IPreviewHandler* handler, const wchar_t* path)
 
 PreviewPane::~PreviewPane()
 {
+    if (worker_.joinable()) {
+        worker_.request_stop();
+        CancelSynchronousIo(worker_.native_handle());
+        worker_.join();
+    }
     unloadHandler();
     releaseBitmap();
 }
@@ -250,6 +257,12 @@ void PreviewPane::refresh()
     if (hwnd_ == nullptr) {
         return;
     }
+    {
+        std::lock_guard guard(mutex_);
+        ++generation_;
+        pending_.reset();
+        ready_.reset();
+    }
     releaseBitmap();
     KillTimer(hwnd_, kSettleTimer); // restarting below is what debounces rapid selection changes
     unloadHandler();
@@ -258,19 +271,16 @@ void PreviewPane::refresh()
 
     if (hasEntry_ && visible_) {
         const std::wstring ext = entry_.isDirectory ? std::wstring() : extensionOf(entry_.name);
-        if (isOneOf(ext, {L"png", L"jpg", L"jpeg", L"bmp", L"gif"}) && loadImage(entry_.path)) {
-            mode_ = Mode::Image;
-        } else if (isOneOf(ext, {L"txt", L"md", L"cpp", L"h", L"log", L"ini", L"json"}) &&
-                   loadText(entry_.path)) {
-            mode_ = Mode::Text;
-            ShowWindow(edit_, SW_SHOWNA);
-        } else {
-            // Info view shows at once; a handler preview replaces it once the selection settles.
-            mode_ = Mode::Info;
-            if (!ext.empty() && entry_.driveType == 0 && entry_.size > 0 &&
-                entry_.size <= kMaxHandlerBytes) {
-                SetTimer(hwnd_, kSettleTimer, kSettleMs, nullptr);
-            }
+        mode_ = Mode::Info;
+        const bool image = isOneOf(ext, {L"png", L"jpg", L"jpeg", L"bmp", L"gif", L"tif", L"tiff"});
+        if (image || isOneOf(ext, {L"txt", L"md", L"cpp", L"h", L"log", L"ini", L"json"})) {
+            std::lock_guard guard(mutex_);
+            pending_ = Work{entry_.path, image, generation_, hwnd_};
+            if (!worker_.joinable())
+                worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
+            wake_.notify_one();
+        } else if (!ext.empty() && !entry_.driveType && entry_.size && entry_.size <= kMaxHandlerBytes) {
+            SetTimer(hwnd_, kSettleTimer, kSettleMs, nullptr);
         }
     }
     InvalidateRect(hwnd_, nullptr, TRUE);
@@ -282,7 +292,21 @@ void PreviewPane::onSettled()
     if (!hasEntry_ || !visible_ || mode_ != Mode::Info) {
         return;
     }
-    if (loadHandler()) {
+    const auto ext = extensionOf(entry_.name);
+    if (isOneOf(ext, {L"png", L"jpg", L"jpeg", L"bmp", L"gif", L"tif", L"tiff",
+                      L"txt", L"md", L"cpp", L"h", L"log", L"ini", L"json"})) return;
+    const bool measure = GetEnvironmentVariableW(L"FC_TRACE_PREVIEW", nullptr, 0) != 0;
+    LARGE_INTEGER start{}, end{}, frequency{};
+    if (measure) QueryPerformanceCounter(&start);
+    const bool loaded = loadHandler();
+    if (measure) {
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&frequency);
+        const double ms = (end.QuadPart - start.QuadPart) * 1000.0 / frequency.QuadPart;
+        OutputDebugStringW((std::wstring(L"FileCrawler Shell preview ms ") + std::to_wstring(ms) +
+                            (loaded ? L" loaded\n" : L" fallback\n")).c_str());
+    }
+    if (loaded) {
         mode_ = Mode::Handler;
         InvalidateRect(hwnd_, nullptr, TRUE);
     }
@@ -295,6 +319,8 @@ bool PreviewPane::loadHandler()
     if (host_ == nullptr) {
         return false;
     }
+    const auto generation = generation_;
+    const auto path = entry_.path;
     const std::wstring ext = L"." + extensionOf(entry_.name);
     wchar_t clsidText[64] = {};
     DWORD size = static_cast<DWORD>(std::size(clsidText));
@@ -313,13 +339,16 @@ bool PreviewPane::loadHandler()
                                 IID_PPV_ARGS(handler.GetAddressOf())))) {
         return false;
     }
-    if (!initHandler(handler.Get(), entry_.path.c_str())) {
+    if (!initHandler(handler.Get(), path.c_str())) return false;
+    if (generation != generation_ || !host_) {
+        handler->Unload();
         return false;
     }
     RECT rect{};
     GetClientRect(hwnd_, &rect);
     MoveWindow(host_, 0, 0, rect.right, rect.bottom, FALSE);
-    if (FAILED(handler->SetWindow(host_, &rect)) || FAILED(handler->DoPreview())) {
+    if (FAILED(handler->SetWindow(host_, &rect)) || FAILED(handler->DoPreview()) ||
+        generation != generation_ || !host_) {
         handler->Unload();
         return false;
     }
@@ -341,90 +370,66 @@ void PreviewPane::unloadHandler()
     }
 }
 
-bool PreviewPane::loadImage(const Path& path)
+void PreviewPane::run(std::stop_token stop)
 {
-    using Microsoft::WRL::ComPtr;
-
-    ComPtr<IWICImagingFactory> factory;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(factory.GetAddressOf())))) {
-        return false;
+    while (!stop.stop_requested()) {
+        std::unique_lock guard(mutex_);
+        if (!wake_.wait(guard, stop, [this] { return pending_.has_value(); })) return;
+        auto work = std::move(*pending_);
+        pending_.reset();
+        guard.unlock();
+        Preview data;
+        if (work.image) {
+            auto result = platform::ThumbnailJob::image(work.path, kMaxImageSide);
+            if (!result.ok()) continue;
+            data.image = std::move(result.value());
+        } else if (!loadText(work.path, data.text)) continue;
+        guard.lock();
+        if (work.generation != generation_ || stop.stop_requested()) continue;
+        ready_ = std::move(data);
+        if (!PostMessageW(work.target, kReady, 0, 0)) ready_.reset();
     }
-    ComPtr<IWICBitmapDecoder> decoder;
-    if (FAILED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
-                                                  WICDecodeMetadataCacheOnDemand,
-                                                  decoder.GetAddressOf()))) {
-        return false;
-    }
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(0, frame.GetAddressOf()))) {
-        return false;
-    }
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(factory->CreateFormatConverter(converter.GetAddressOf())) ||
-        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGR,
-                                     WICBitmapDitherTypeNone, nullptr, 0.0,
-                                     WICBitmapPaletteTypeCustom))) {
-        return false;
-    }
-
-    UINT width = 0;
-    UINT height = 0;
-    if (FAILED(converter->GetSize(&width, &height)) || width == 0 || height == 0) {
-        return false;
-    }
-
-    // Large photos are scaled down first, so the bitmap stays small.
-    ComPtr<IWICBitmapSource> source = converter;
-    const UINT longest = std::max(width, height);
-    if (longest > kMaxImageSide) {
-        const UINT scaledWidth = std::max<UINT>(
-            1, static_cast<UINT>(static_cast<uint64_t>(width) * kMaxImageSide / longest));
-        const UINT scaledHeight = std::max<UINT>(
-            1, static_cast<UINT>(static_cast<uint64_t>(height) * kMaxImageSide / longest));
-        ComPtr<IWICBitmapScaler> scaler;
-        if (FAILED(factory->CreateBitmapScaler(scaler.GetAddressOf())) ||
-            FAILED(scaler->Initialize(converter.Get(), scaledWidth, scaledHeight,
-                                      WICBitmapInterpolationModeFant))) {
-            return false;
-        }
-        source = scaler;
-        width = scaledWidth;
-        height = scaledHeight;
-    }
-
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(width);
-    info.bmiHeader.biHeight = -static_cast<LONG>(height);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* bits = nullptr;
-    HBITMAP bitmap = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (bitmap == nullptr) {
-        return false;
-    }
-    const UINT stride = width * 4;
-    if (FAILED(source->CopyPixels(nullptr, stride, stride * height, static_cast<BYTE*>(bits)))) {
-        DeleteObject(bitmap);
-        return false;
-    }
-    bitmap_ = bitmap;
-    bitmapWidth_ = static_cast<int>(width);
-    bitmapHeight_ = static_cast<int>(height);
-    return true;
 }
 
-bool PreviewPane::loadText(const Path& path)
+void PreviewPane::display()
 {
+    std::unique_lock guard(mutex_);
+    auto data = std::exchange(ready_, std::nullopt);
+    guard.unlock();
+    if (!data || !visible_ || !hasEntry_) return;
+    const auto& image = data->image;
+    if (image.width) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = image.width;
+        info.bmiHeader.biHeight = -image.height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        bitmap_ = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bitmap_) return;
+        std::memcpy(bits, image.pixels.data(), image.pixels.size());
+        bitmapWidth_ = image.width;
+        bitmapHeight_ = image.height;
+        mode_ = Mode::Image;
+    } else {
+        mode_ = Mode::Text;
+        SetWindowTextW(edit_, data->text.c_str());
+        SendMessageW(edit_, EM_SETSEL, 0, 0);
+        ShowWindow(edit_, SW_SHOWNA);
+    }
+    InvalidateRect(hwnd_, nullptr, TRUE);
+}
+
+bool PreviewPane::loadText(const Path& path, std::wstring& text)
+{
+    std::vector<char> bytes(kMaxTextBytes);
     const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return false;
     }
-    std::vector<char> bytes(kMaxTextBytes);
     DWORD read = 0;
     const BOOL ok = ReadFile(file, bytes.data(), kMaxTextBytes, &read, nullptr);
     CloseHandle(file);
@@ -432,9 +437,7 @@ bool PreviewPane::loadText(const Path& path)
         return false;
     }
     bytes.resize(read);
-    const std::wstring text = forEditControl(decodeText(bytes));
-    SetWindowTextW(edit_, text.c_str());
-    SendMessageW(edit_, EM_SETSEL, 0, 0);
+    text = forEditControl(decodeText(bytes));
     return true;
 }
 
@@ -511,6 +514,9 @@ LRESULT CALLBACK PreviewPane::windowProc(HWND hwnd, UINT message, WPARAM wParam,
     case WM_PAINT:
         self->paint();
         return 0;
+    case kReady:
+        self->display();
+        return 0;
     case WM_TIMER:
         if (wParam == kSettleTimer) {
             self->onSettled();
@@ -539,6 +545,7 @@ LRESULT CALLBACK PreviewPane::windowProc(HWND hwnd, UINT message, WPARAM wParam,
         return 0;
     case WM_DESTROY:
         // Runs before the child windows are destroyed, so the handler can unload cleanly.
+        self->worker_.request_stop();
         KillTimer(hwnd, kSettleTimer);
         self->unloadHandler();
         break;

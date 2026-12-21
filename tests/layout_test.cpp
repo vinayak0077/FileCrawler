@@ -56,3 +56,38 @@ FC_TEST(layoutPreviewVisible144Dpi)
     FC_CHECK(sameRect(layout.listRect, 332, 180, 648, 662));
     FC_CHECK(sameRect(layout.previewRect, 650, 180, 1100, 662));
 }
+
+FC_TEST(compactSidebarReclaimsListSpace)
+{
+    for (const int dpi : {96, 120, 144, 168, 192, 240}) {
+        for (const bool preview : {true, false}) {
+            const auto full = layoutAt(preview, dpi);
+            const auto compact = fc::ui::computeLayout({0, 0, 1100, 700}, preview, dpi, true);
+            const auto& side = compact.sidebarRect;
+            FC_CHECK(side.left > 0 && side.right < compact.listRect.left);
+            FC_CHECK(side.top > compact.listRect.top && side.bottom < compact.listRect.bottom);
+            FC_CHECK(side.right - side.left == 48 * dpi / 96 ||
+                     side.right - side.left == 48 * dpi / 96 - 1);
+            FC_CHECK(compact.listRect.left < full.listRect.left);
+            // At high DPI the preview may regain width previously lost to the sidebar.
+            FC_CHECK(compact.previewRect.left <= full.previewRect.left);
+            FC_CHECK(compact.previewRect.right == full.previewRect.right);
+            if (full.listRect.right > full.listRect.left)
+                FC_CHECK(compact.previewRect.left == full.previewRect.left);
+            FC_CHECK(compact.addressBarRect.left == full.addressBarRect.left);
+            FC_CHECK(compact.listRect.right <= compact.previewRect.left);
+        }
+    }
+}
+
+FC_TEST(compactSidebarSmallWindow)
+{
+    for (int w = 0; w <= 140; ++w) {
+        for (int h = 0; h <= 260; ++h) {
+            const auto layout = fc::ui::computeLayout({0, 0, w, h}, true, 120, true);
+            const auto& r = layout.sidebarRect;
+            FC_CHECK(r.left <= r.right && r.right <= layout.listRect.left);
+            FC_CHECK(r.top <= r.bottom && r.bottom <= h);
+        }
+    }
+}

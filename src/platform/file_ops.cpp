@@ -1,4 +1,11 @@
 #include "platform/file_ops.hpp"
+#include "platform/archive_job.hpp"
+#include "platform/drive_eject.hpp"
+#include "core/item_name.hpp"
+#include <array>
+#include "platform/conflict_files.hpp"
+#include <set>
+#include <optional>
 
 #include <shellapi.h>
 #include <cstddef>
@@ -64,13 +71,15 @@ Path uniquePath(const Path& folder, const std::wstring& name)
     return path;
 }
 
-HRESULT queueItems(IFileOperation* fileOp, const FileOp& op, IShellItem* destination)
+HRESULT queueItems(IFileOperation* fileOp, const FileOp& op, IShellItem* destination, OpJob& job)
 {
     if (op.kind == FileOpKind::NewFolder) {
         return fileOp->NewItem(destination, FILE_ATTRIBUTE_DIRECTORY, op.newName.c_str(), nullptr,
                                nullptr);
     }
     for (size_t i = 0; i < op.sources.size(); ++i) {
+        if (job.cancel) return E_ABORT;
+        const auto* proposed = op.newNames.empty() ? nullptr : op.newNames[i].c_str();
         ComPtr<IShellItem> item;
         HRESULT hr = SHCreateItemFromParsingName(op.sources[i].c_str(), nullptr,
                                                  IID_PPV_ARGS(item.GetAddressOf()));
@@ -79,10 +88,10 @@ HRESULT queueItems(IFileOperation* fileOp, const FileOp& op, IShellItem* destina
         }
         switch (op.kind) {
         case FileOpKind::Copy:
-            hr = fileOp->CopyItem(item.Get(), destination, nullptr, nullptr);
+            hr = fileOp->CopyItem(item.Get(), destination, proposed, nullptr);
             break;
         case FileOpKind::Move:
-            hr = fileOp->MoveItem(item.Get(), destination, nullptr, nullptr);
+            hr = fileOp->MoveItem(item.Get(), destination, proposed, nullptr);
             break;
         case FileOpKind::Delete:
             hr = fileOp->DeleteItem(item.Get(), nullptr);
@@ -108,10 +117,11 @@ HRESULT queueItems(IFileOperation* fileOp, const FileOp& op, IShellItem* destina
 // Never overwrites: a taken name is left to the shell's own conflict prompt. Items that can no
 // longer be found (gone from the Recycle Bin, moved again, folder deleted) are skipped and counted.
 // Returns S_FALSE when nothing could be queued.
-HRESULT queueUndo(IFileOperation* fileOp, const FileOp& op, size_t& skipped)
+HRESULT queueUndo(IFileOperation* fileOp, const FileOp& op, size_t& skipped, OpJob& job)
 {
     size_t queued = 0;
     for (const UndoItem& entry : op.undo) {
+        if (job.cancel) return E_ABORT;
         if (op.undoOf == FileOpKind::NewFile) { // undo of a create: the new item goes to the Recycle Bin
             ComPtr<IShellItem> created;
             if (SUCCEEDED(SHCreateItemFromParsingName(entry.from.c_str(), nullptr,
@@ -210,7 +220,7 @@ bool isWantedBinItem(IShellItem* item, const std::vector<Path>& wanted)
 }
 
 // The Recycle Bin's items, or only those deleted from the wanted paths. Nothing is cached.
-HRESULT binItems(const std::vector<Path>& wanted, std::vector<ComPtr<IShellItem>>& out)
+HRESULT binItems(OpJob& job, const std::vector<Path>& wanted, std::vector<ComPtr<IShellItem>>& out)
 {
     ComPtr<IShellItem> bin;
     HRESULT hr = SHGetKnownFolderItem(FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, nullptr,
@@ -224,19 +234,23 @@ HRESULT binItems(const std::vector<Path>& wanted, std::vector<ComPtr<IShellItem>
         return hr;
     }
     ComPtr<IShellItem> item;
-    while (items->Next(1, item.ReleaseAndGetAddressOf(), nullptr) == S_OK) {
+    while ((hr = items->Next(1, item.ReleaseAndGetAddressOf(), nullptr)) == S_OK) {
+        if (job.cancel) return E_ABORT;
         if (wanted.empty() || isWantedBinItem(item.Get(), wanted)) {
             out.push_back(item);
         }
     }
-    return S_OK;
+    // Multiple deleted versions can have the same display path. Never expand a
+    // selection into a larger permanent deletion than the user confirmed.
+    if (!wanted.empty() && out.size() > wanted.size()) return HRESULT_FROM_WIN32(ERROR_DUP_NAME);
+    return FAILED(hr) ? hr : S_OK;
 }
 
 // The shell's own "undelete" verb on the bin items (empty sources = all). Conflict prompts are the shell's.
 Result<void> restoreFromBin(const FileOp& op, OpJob& job, HWND owner)
 {
     std::vector<ComPtr<IShellItem>> items;
-    HRESULT hr = binItems(op.sources, items);
+    HRESULT hr = binItems(job, op.sources, items);
     if (FAILED(hr)) {
         return hresultError(hr, L"Cannot read the Recycle Bin");
     }
@@ -248,6 +262,7 @@ Result<void> restoreFromBin(const FileOp& op, OpJob& job, HWND owner)
     std::vector<PCUITEMID_CHILD> children;
     ComPtr<IShellFolder> folder;
     for (const ComPtr<IShellItem>& item : items) {
+        if (job.cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
         PIDLIST_ABSOLUTE full = nullptr;
         if (FAILED(SHGetIDListFromObject(item.Get(), &full))) {
             return Fail(ErrorCode::IoError, L"Cannot read a Recycle Bin item");
@@ -282,7 +297,8 @@ Result<void> restoreFromBin(const FileOp& op, OpJob& job, HWND owner)
         info.lpVerb = "undelete";
         info.lpVerbW = L"undelete";
         info.nShow = SW_SHOWNORMAL;
-        hr = menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
+        job.cancellable = false; // the native restore verb controls cancellation after handoff
+        hr = job.cancel ? E_ABORT : menu->InvokeCommand(reinterpret_cast<CMINVOKECOMMANDINFO*>(&info));
     }
     DestroyMenu(popup);
     if (FAILED(hr)) {
@@ -297,27 +313,17 @@ Result<void> restoreFromBin(const FileOp& op, OpJob& job, HWND owner)
     return Ok();
 }
 
-Result<void> emptyBin(OpJob& job, HWND owner)
-{
-    const HRESULT hr = SHEmptyRecycleBinW(owner, nullptr,
-                                          SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND);
-    if (FAILED(hr)) {
-        return hresultError(hr, L"Cannot empty the Recycle Bin");
-    }
-    job.percent = 100;
-    return Ok();
-}
-
 // Queues the chosen bin items for permanent deletion. S_FALSE when none could be found.
-HRESULT queuePurge(IFileOperation* fileOp, const FileOp& op, size_t& skipped)
+HRESULT queuePurge(IFileOperation* fileOp, const FileOp& op, size_t& skipped, OpJob& job)
 {
     std::vector<ComPtr<IShellItem>> items;
-    HRESULT hr = binItems(op.sources, items);
+    HRESULT hr = binItems(job, op.sources, items);
     if (FAILED(hr)) {
         return hr;
     }
     skipped = op.sources.size() > items.size() ? op.sources.size() - items.size() : 0;
     for (const ComPtr<IShellItem>& item : items) {
+        if (job.cancel) return E_ABORT;
         hr = fileOp->DeleteItem(item.Get(), nullptr);
         if (FAILED(hr)) {
             return hr;
@@ -326,7 +332,7 @@ HRESULT queuePurge(IFileOperation* fileOp, const FileOp& op, size_t& skipped)
     return items.empty() ? S_FALSE : S_OK;
 }
 
-Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
+Result<void> execute(const FileOp& op, OpJob& job, HWND owner, bool replace = false)
 {
     const bool needsSources = op.kind != FileOpKind::NewFolder && op.kind != FileOpKind::NewFile &&
                               op.kind != FileOpKind::Undo && op.kind != FileOpKind::Restore &&
@@ -358,7 +364,7 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
         return hresultError(hr, L"Cannot create the file operation");
     }
 
-    // FOF_SILENT: our own ProgressDialog replaces the shell's. Conflict prompts still appear.
+    // Suppress progress only. Shell retains access, elevation and nested conflict UI.
     DWORD flags = FOF_SILENT | FOFX_ADDUNDORECORD;
     if ((op.kind == FileOpKind::Delete && op.toRecycleBin) ||
         (op.kind == FileOpKind::Undo && op.undoOf == FileOpKind::NewFile)) {
@@ -367,8 +373,12 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
     if (op.kind == FileOpKind::Purge || (op.kind == FileOpKind::Delete && !op.toRecycleBin)) {
         flags |= FOF_NOCONFIRMATION; // the app already asked
     }
-    fileOp->SetOperationFlags(flags);
-    fileOp->SetOwnerWindow(owner);
+    // Only this explicitly approved regular file can be replaced. Never apply this
+    // flag to a folder merge, unrelated items, or a whole transfer queue.
+    if (replace) flags |= FOF_NOCONFIRMATION;
+    hr = fileOp->SetOperationFlags(flags);
+    if (FAILED(hr)) return hresultError(hr, L"Cannot configure the file operation");
+    if (owner) fileOp->SetOwnerWindow(owner);
 
     ComPtr<IShellItem> destination;
     if (needsDestination) {
@@ -380,9 +390,10 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
     }
 
     ComPtr<IFileOperationProgressSink> sink;
-    sink.Attach(new OpProgressSink(job, owner));
+    sink.Attach(new OpProgressSink(job, isTransfer(op.kind) ? nullptr : owner));
     DWORD cookie = 0;
-    const bool advised = SUCCEEDED(fileOp->Advise(sink.Get(), &cookie));
+    hr = fileOp->Advise(sink.Get(), &cookie);
+    if (FAILED(hr)) return hresultError(hr, L"Cannot monitor the file operation");
 
     size_t skipped = 0;
     if (op.kind == FileOpKind::NewFile) {
@@ -390,18 +401,19 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
         const std::wstring name = job.created.substr(job.created.find_last_of(L'\\') + 1);
         hr = fileOp->NewItem(destination.Get(), FILE_ATTRIBUTE_NORMAL, name.c_str(), nullptr, nullptr);
     } else {
-        hr = op.kind == FileOpKind::Undo    ? queueUndo(fileOp.Get(), op, skipped)
-             : op.kind == FileOpKind::Purge ? queuePurge(fileOp.Get(), op, skipped)
-                                            : queueItems(fileOp.Get(), op, destination.Get());
+        hr = op.kind == FileOpKind::Undo    ? queueUndo(fileOp.Get(), op, skipped, job)
+             : op.kind == FileOpKind::Purge ? queuePurge(fileOp.Get(), op, skipped, job)
+                                            : queueItems(fileOp.Get(), op, destination.Get(), job);
     }
     BOOL aborted = FALSE;
+    if (job.cancel) hr = E_ABORT;
     if (hr == S_OK) { // S_FALSE: nothing could be queued
         hr = fileOp->PerformOperations();
-        fileOp->GetAnyOperationsAborted(&aborted);
+        const auto status = fileOp->GetAnyOperationsAborted(&aborted);
+        if (SUCCEEDED(hr) && FAILED(status)) hr = status;
     }
-    if (advised) {
-        fileOp->Unadvise(cookie);
-    }
+    fileOp->Unadvise(cookie);
+    if (job.failure && SUCCEEDED(hr)) hr = static_cast<HRESULT>(job.failure);
 
     if (FAILED(hr)) {
         if (hr == E_ABORT || job.cancel.load()) {
@@ -425,12 +437,160 @@ Result<void> execute(const FileOp& op, OpJob& job, HWND owner)
     return Ok();
 }
 
+struct LessPath {
+    bool operator()(const Path& x, const Path& y) const
+    {
+        return CompareStringOrdinal(x.c_str(), -1, y.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+    }
+};
+
+// Keep ordinary runs batched. Flush before an ambiguous target so a later
+// decision cannot grant overwrite permission to any other source.
+Result<void> transfer(const FileOp& op, OpJob& job, HWND owner)
+{
+    if (op.destination.empty() || op.sources.empty()) return execute(op, job, owner);
+    Path folder = op.destination;
+    if (folder.back() != L'\\' && folder.back() != L'/') folder += L'\\';
+    // Review regular top-level files together. Never grant blanket overwrite
+    // permission to a directory, link, repeated target or a later collision.
+    struct Match {
+        size_t sourceIndex;
+        conflicts::Snapshot incoming, existing;
+    };
+    std::vector<Match> matches;
+    auto rows = std::make_shared<ConflictFiles>();
+    std::set<Path, LessPath> reviewed;
+    for (size_t index = 0; index < op.sources.size(); ++index) {
+        if (job.cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+        const Path& src = op.sources[index];
+        const auto name = src.substr(src.find_last_of(L"\\/") + 1);
+        if (name.empty()) continue;
+        const auto target = folder + name;
+        const auto attrs = GetFileAttributesW(target.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+            CompareStringOrdinal(src.c_str(), -1, target.c_str(), -1, TRUE) == CSTR_EQUAL ||
+            !reviewed.insert(target).second) continue;
+        conflicts::Snapshot incoming, existing;
+        if (!conflicts::snapshot(src, incoming) || !conflicts::snapshot(target, existing)) continue;
+        if (incoming.volume == existing.volume && incoming.index == existing.index) continue;
+        matches.push_back({index, incoming, existing});
+        rows->push_back({name, incoming.size, existing.size, incoming.modified, existing.modified});
+    }
+    const auto action = rows->empty() ? Decision::Cancel : job.askFiles(op.destination, rows);
+    if (!rows->empty() && (action == Decision::Cancel || action == Decision::Merge))
+        return Fail(ErrorCode::Cancelled, L"Cancelled.");
+    size_t nextMatch = 0;
+    std::array<std::optional<Decision>, 3> rules{};
+    FileOp group;
+    group.kind = op.kind;
+    group.destination = op.destination;
+    std::set<Path, LessPath> planned;
+    auto flush = [&](bool replace) -> Result<void> {
+        if (group.sources.empty()) return Ok();
+        job.known = false;
+        job.percent = 0;
+        auto status = execute(group, job, owner, replace);
+        group.sources.clear();
+        group.newNames.clear();
+        planned.clear();
+        return status;
+    };
+    for (size_t index = 0; index < op.sources.size(); ++index) {
+        if (job.cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+        const auto& src = op.sources[index];
+        const auto name = src.substr(src.find_last_of(L"\\/") + 1);
+        if (name.empty()) return Fail(ErrorCode::InvalidArgument, L"Choose a file or folder.");
+        const auto target = folder + name;
+        const bool listed = nextMatch < matches.size() && matches[nextMatch].sourceIndex == index;
+        Decision approved = Decision::Cancel;
+        if (listed) {
+            approved = fileDecision(action, rows->at(nextMatch));
+            ++nextMatch;
+            if (approved == Decision::Skip) { ++job.skipped; continue; }
+            if (approved == Decision::Cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+        }
+        if (planned.contains(target)) {
+            if (auto result = flush(false); !result.ok()) return result;
+        }
+        const DWORD existing = GetFileAttributesW(target.c_str());
+        if (listed && existing == INVALID_FILE_ATTRIBUTES)
+            return Fail(ErrorCode::IoError, L"Destination changed during review: " + target);
+        if (existing == INVALID_FILE_ATTRIBUTES) {
+            planned.insert(target);
+            group.sources.push_back(src);
+            continue; // Shell handles a destination that appeared later or is inaccessible.
+        }
+        if (auto result = flush(false); !result.ok()) return result;
+        const DWORD source = GetFileAttributesW(src.c_str());
+        if (source == INVALID_FILE_ATTRIBUTES) return Fail(ErrorCode::IoError, L"Cannot read " + src, GetLastError());
+        const bool same = CompareStringOrdinal(src.c_str(), -1, target.c_str(), -1, TRUE) == CSTR_EQUAL;
+        if (same && op.kind == FileOpKind::Move) { ++job.skipped; continue; }
+        job.item(name);
+        const bool directory = (source & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        const bool mixed = same || ((source ^ existing) & FILE_ATTRIBUTE_DIRECTORY) ||
+                           ((source | existing) & FILE_ATTRIBUTE_REPARSE_POINT);
+        const auto type = mixed ? Collision::Mixed : directory ? Collision::Folders : Collision::Files;
+        auto& cached = rules[static_cast<size_t>(type)];
+        Decision choice = Decision::Both;
+        if (listed) {
+            const auto& match = matches[nextMatch - 1];
+            if (type != Collision::Files || !conflicts::unchanged(src, match.incoming) ||
+                !conflicts::unchanged(target, match.existing))
+                return Fail(ErrorCode::IoError, L"File changed during review: " + name);
+            choice = approved;
+        } else if (!same) {
+            if (cached) choice = *cached;
+            else {
+                const auto reply = job.conflict(target, type);
+                choice = reply.action;
+                if (reply.remaining) cached = choice;
+            }
+        }
+        if (choice == Decision::Cancel || job.cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+        if (choice == Decision::Skip) { ++job.skipped; continue; }
+        if (choice == Decision::Both) {
+            for (size_t i = 2; ; ++i) {
+                if (job.cancel) return Fail(ErrorCode::Cancelled, L"Cancelled.");
+                const auto candidate = names::numbered(name, directory, i);
+                if (names::problem(candidate)) return Fail(ErrorCode::InvalidArgument, L"Shorten the filename first.");
+                if (GetFileAttributesW((folder + candidate).c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+                const auto err = GetLastError();
+                if (err != ERROR_FILE_NOT_FOUND) return Fail(ErrorCode::IoError, L"Cannot check " + candidate, err);
+                group.newNames.push_back(candidate);
+                break;
+            }
+        }
+        if (choice == Decision::Replace &&
+            (GetFileAttributesW(target.c_str()) != existing || GetFileAttributesW(src.c_str()) != source))
+            return Fail(ErrorCode::IoError, L"The conflicting item changed. Check the folder and try again.");
+        group.sources.push_back(src);
+        if (auto result = flush(type == Collision::Files && choice == Decision::Replace); !result.ok()) return result;
+    }
+    return flush(false);
+}
+
 } // namespace
 
 void FileOps::run(const FileOp& op, OpJob& job, HWND owner)
 {
     job.percent = 0;
-    job.result = execute(op, job, owner);
+    if (op.kind == FileOpKind::Zip || op.kind == FileOpKind::Extract) {
+        job.result = runArchive(op, job);
+    } else if (op.kind == FileOpKind::Eject) {
+        job.cancellable = false;
+        if (job.cancel || op.sources.empty() || op.sources.front().empty()) {
+            job.result = Fail(ErrorCode::Cancelled, L"Cancelled.");
+            return;
+        }
+        const DWORD code = ejectDrive(op.sources.front()[0]);
+        if (code) {
+            const bool busy = code == ERROR_ACCESS_DENIED || code == ERROR_SHARING_VIOLATION || code == ERROR_BUSY;
+            job.result = Fail(ErrorCode::IoError, busy ? L"The drive is busy or access was denied. Close open files and try again."
+                                                       : L"Windows could not eject the drive.", code);
+        }
+    } else if (job.conflict && (op.kind == FileOpKind::Copy || op.kind == FileOpKind::Move)) {
+        job.result = transfer(op, job, owner);
+    } else job.result = execute(op, job, owner);
 }
 
 } // namespace fc::platform
