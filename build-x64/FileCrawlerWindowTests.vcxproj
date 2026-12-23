@@ -462,6 +462,8 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
     <ClCompile Include="V:\codes\FileCrawler\src\platform\utf8.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\platform\walk_search.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\address_bar.cpp" />
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\ascii_scene.cpp" />
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\backdrop.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\command_bar.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\dialog.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\file_list.cpp" />
@@ -473,11 +475,13 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
     <ClCompile Include="V:\codes\FileCrawler\src\ui\message_dialog.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\notification.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\operation_dialogs.cpp" />
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\performance.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\preview_pane.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\progress_dialog.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\properties_dialog.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\search_box.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\sidebar.cpp" />
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\split_view.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\tab_strip.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\theme.cpp" />
     <ClCompile Include="V:\codes\FileCrawler\src\ui\thumb_worker.cpp" />

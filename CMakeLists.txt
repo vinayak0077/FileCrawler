@@ -111,3 +111,7 @@ add_executable(FileCrawlerIndexProbe tests/bench/index_probe.cpp
     src/core/mft_index.cpp src/core/mft_cache.cpp)
 fc_configure(FileCrawlerIndexProbe)
 target_link_libraries(FileCrawlerIndexProbe PRIVATE psapi)
+
+add_executable(FileCrawlerSceneTests tests/ui/ascii_scene_tests.cpp src/ui/ascii_scene.cpp)
+fc_configure(FileCrawlerSceneTests)
+add_test(NAME FileCrawlerSceneTests COMMAND FileCrawlerSceneTests)

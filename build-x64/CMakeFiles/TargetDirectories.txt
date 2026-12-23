@@ -6,6 +6,7 @@ V:/codes/FileCrawler/build-x64/CMakeFiles/FileCrawlerDialogTests.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/FileCrawlerNameTests.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/FileCrawlerWindowTests.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/FileCrawlerIndexProbe.dir
+V:/codes/FileCrawler/build-x64/CMakeFiles/FileCrawlerSceneTests.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/RUN_TESTS.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/ALL_BUILD.dir
 V:/codes/FileCrawler/build-x64/CMakeFiles/ZERO_CHECK.dir

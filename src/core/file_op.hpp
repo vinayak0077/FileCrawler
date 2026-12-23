@@ -28,6 +28,7 @@ struct FileOp {
     unsigned long clipboardSequence = 0;
     FileOpKind undoOf = FileOpKind::Move; // for Undo: what is being undone
     std::vector<UndoItem> undo;           // for Undo
+    bool preserveReplacementTimes = false; // ZIP updates normally get the local write time
 };
 
 } // namespace fc

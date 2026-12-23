@@ -72,6 +72,47 @@ void exercise()
     host.onSidebarModeChanged = {};
     auto& list = host.fileList();
     const HWND view = list.handle();
+    Performance saved;
+    host.onPerformanceChanged = [&](const Performance& p) { saved=p; };
+    host.setSettingsVisible(true);
+    auto clickSetting = [window](int id) {
+        CHECK(IsWindowVisible(GetDlgItem(window,id)));
+        SendDlgItemMessageW(window,id,BM_CLICK,0,0);
+    };
+    clickSetting(7100); // Performance
+    CHECK(!IsWindowVisible(GetDlgItem(window,7102)));
+    clickSetting(7101); // Pro
+    CHECK(saved.active() && saved.scene == Scene::Crawler);
+    clickSetting(7106);
+    CHECK(!saved.active() && !IsWindowVisible(GetDlgItem(window,7110)));
+    clickSetting(7106);
+    for (int i=7102;i<=7105;++i) clickSetting(i);
+    CHECK(saved.split && saved.glass && saved.fluid && saved.depth);
+    CHECK(IsWindowVisible(GetDlgItem(window,7110)));
+    host.setSettingsVisible(false);
+    CHECK(IsWindowVisible(view));
+    CHECK(host.layout().listRect.right < host.layout().statusBarRect.right);
+    RECT previous{};
+    GetWindowRect(window,&previous);
+    SetWindowPos(window,nullptr,0,0,340,480,SWP_NOMOVE|SWP_NOZORDER);
+    CHECK(host.layout().listRect.right == host.layout().statusBarRect.right);
+    SetWindowPos(window,nullptr,0,0,previous.right-previous.left,previous.bottom-previous.top,SWP_NOMOVE|SWP_NOZORDER);
+    CHECK(host.layout().listRect.right < host.layout().statusBarRect.right);
+    for (Scene scene : {Scene::Guardian,Scene::Hanging,Scene::Crawler,Scene::Solar}) {
+        saved.scene=scene;
+        host.setPerformance(saved);
+        SendMessageW(view,WM_TIMER,Backdrop::timer,0);
+        UpdateWindow(view);
+    }
+    host.setSettingsVisible(true);
+    clickSetting(7100);
+    clickSetting(7101); // Pro off
+    CHECK(!saved.pro && saved.scene == Scene::Solar);
+    clickSetting(7100);
+    CHECK(IsWindowVisible(GetDlgItem(window,kCommandCrawlerSettings)));
+    host.setSettingsVisible(false);
+    CHECK(host.layout().listRect.right == host.layout().statusBarRect.right);
+    host.onPerformanceChanged={};
     SetFocus(view);
     auto& panel = host.statusBar().transfers;
     OpJob tiny;
@@ -198,6 +239,105 @@ void exercise()
     item.name = L"example.txt";
     item.path = rows.folder + L"\\" + item.name;
     rows.entries.push_back(item);
+    // Simulate a native hover notification with an unclipped DC. Row zero
+    // must not erase row one even if a new animation frame is pending.
+    {
+        Listing two = rows;
+        FileEntry other = item;
+        other.name = L"second.txt";
+        other.path = rows.folder + L"\\" + other.name;
+        two.entries.push_back(other);
+        Performance animated;
+        animated.pro = true;
+        animated.depth = true;
+        animated.fluid = true;
+        list.setPerformance(animated);
+        // App::showListing suspends redraw around both setListing and restoreView.
+        // The inner restore must leave that transaction in control.
+        SendMessageW(view, WM_SETREDRAW, FALSE, 0);
+        const auto visibleBefore = GetWindowLongPtrW(view, GWL_STYLE) & WS_VISIBLE;
+        list.setListing(two);
+        list.restoreView(0, item.name);
+        CHECK((GetWindowLongPtrW(view, GWL_STYLE) & WS_VISIBLE) == visibleBefore);
+        SendMessageW(view, WM_SETREDRAW, TRUE, 0);
+        CHECK(IsWindowVisible(view));
+        UpdateWindow(view);
+        RECT client{};
+        GetClientRect(view, &client);
+        HDC screen = GetDC(view);
+        HDC mem = CreateCompatibleDC(screen);
+        HBITMAP image = CreateCompatibleBitmap(screen,client.right,client.bottom);
+        CHECK(mem && image);
+        auto previous = SelectObject(mem,image);
+        ReleaseDC(view,screen);
+        for (auto mode : {ViewMode::Details, ViewMode::Medium, ViewMode::List}) {
+            list.setViewMode(mode);
+            UpdateWindow(view);
+            RECT untouched{};
+            CHECK(ListView_GetItemRect(view,1,&untouched,LVIR_BOUNDS));
+            const int x=untouched.left+3, y=untouched.top+3;
+            const COLORREF marker=RGB(247,13,198);
+            CHECK(SetPixelV(mem,x,y,marker));
+            NMLVCUSTOMDRAW event{};
+            event.nmcd.hdr.code=NM_CUSTOMDRAW;
+            event.nmcd.hdr.hwndFrom=view;
+            event.nmcd.hdc=mem;
+            event.nmcd.dwItemSpec=0;
+            LRESULT reply=0;
+            // Even the first four hover changes after switching views must
+            // leave no pending whole-window invalidation from an animation tick.
+            for (int pass=0;pass<4;++pass) {
+                RECT hovered{};
+                CHECK(ListView_GetItemRect(view,pass%2,&hovered,LVIR_BOUNDS));
+                CHECK(!GetUpdateRect(view,nullptr,FALSE));
+                SendMessageW(view,WM_MOUSEMOVE,0,MAKELPARAM(hovered.left+8,hovered.top+8));
+                // Check before UpdateWindow can hide a transient hover redraw.
+                CHECK(!GetUpdateRect(view,nullptr,FALSE));
+                UpdateWindow(view);
+                CHECK(!GetUpdateRect(view,nullptr,FALSE));
+                SendMessageW(view,WM_TIMER,Backdrop::timer,0);
+                CHECK(!GetUpdateRect(view,nullptr,FALSE));
+            }
+            for (DWORD stage : {CDDS_PREPAINT,CDDS_ITEMPREPAINT,CDDS_POSTPAINT}) {
+                event.nmcd.dwDrawStage=stage;
+                CHECK(list.handleNotify(&event.nmcd.hdr,reply));
+                CHECK(GetPixel(mem,x,y)==marker);
+            }
+            if (mode==ViewMode::Details) {
+                // Draw the same row with different inherited fonts. Every
+                // pixel in the name column must stay put across both paths.
+                RECT first{};
+                CHECK(ListView_GetItemRect(view,0,&first,LVIR_BOUNDS));
+                auto sampleName = [&](int stockFont) {
+                    int savedDC=SaveDC(mem);
+                    SelectObject(mem,GetStockObject(stockFont));
+                    event.nmcd.dwDrawStage=CDDS_ITEMPREPAINT;
+                    CHECK(list.handleNotify(&event.nmcd.hdr,reply));
+                    std::vector<COLORREF> pixels;
+                    for(int py=first.top;py<first.bottom;++py)
+                        for(int px=first.left+40;px<first.left+200;++px)
+                            pixels.push_back(GetPixel(mem,px,py));
+                    RestoreDC(mem,savedDC);
+                    return pixels;
+                };
+                ListView_SetItemState(view,-1,0,LVIS_SELECTED | LVIS_FOCUSED);
+                UpdateWindow(view);
+                const auto normal=sampleName(DEFAULT_GUI_FONT);
+                CHECK(normal==sampleName(SYSTEM_FIXED_FONT));
+                for (int dx : {48, 86, 140, 230}) {
+                    SendMessageW(view,WM_MOUSEMOVE,0,MAKELPARAM(first.left+dx,first.top+8));
+                    CHECK(normal==sampleName(DEFAULT_GUI_FONT));
+                }
+                SendMessageW(view,WM_MOUSELEAVE,0,0);
+                CHECK(normal==sampleName(DEFAULT_GUI_FONT));
+            }
+        }
+        SelectObject(mem,previous);
+        DeleteObject(image);
+        DeleteDC(mem);
+        list.setPerformance({});
+        list.setViewMode(ViewMode::Details);
+    }
     list.setListing(rows);
     list.restoreView(0, item.name);
     int commits = 0, creations = 0;

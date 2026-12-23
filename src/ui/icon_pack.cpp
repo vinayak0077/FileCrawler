@@ -9,6 +9,7 @@ using std::min;
 #include <gdiplus.h>
 
 #include <string>
+#include <string_view>
 
 #ifdef _MSC_VER
 #pragma comment(lib, "gdiplus.lib")
@@ -17,7 +18,7 @@ using std::min;
 namespace fc::ui {
 namespace {
 
-constexpr int kSizes[] = {16, 20, 24, 32, 48};
+constexpr int kSizes[] = {16, 20, 24, 25, 28, 30, 32, 36, 40, 48, 60, 64, 72, 80, 84, 96, 120, 128, 144, 160, 168, 192, 224, 240, 256};
 
 int pickSize(int pixels)
 {
@@ -26,7 +27,7 @@ int pickSize(int pixels)
             return size;
         }
     }
-    return 48;
+    return 256;
 }
 
 // GDI+ starts on first use and shuts down at exit.
@@ -80,13 +81,51 @@ HICON IconPack::load(const wchar_t* name, int pixelSize)
         return nullptr;
     }
     static const GdiplusSession session;
-    const std::wstring path = root + L"\\" + std::to_wstring(pickSize(pixelSize)) + L"\\" + name + L".png";
-    Gdiplus::Bitmap bitmap(path.c_str());
-    HICON icon = nullptr;
-    if (bitmap.GetLastStatus() != Gdiplus::Ok || bitmap.GetHICON(&icon) != Gdiplus::Ok) {
-        return nullptr;
+    // ProjectCrawler uses the original grey/teal art and command-bar scaling.
+    const std::wstring_view key(name);
+    if (key == L"project_crawler" || key == L"project_crawler_active") {
+        int nativeSize = 48;
+        for (int px : {16, 20, 24, 32, 48}) {
+            if (px >= pixelSize) {
+                nativeSize = px;
+                break;
+            }
+        }
+        const std::wstring originalPath = root + L"\\" + std::to_wstring(nativeSize) + L"\\" + name + L".png";
+        Gdiplus::Bitmap original(originalPath.c_str());
+        HICON result = nullptr;
+        if (original.GetLastStatus() != Gdiplus::Ok || original.GetHICON(&result) != Gdiplus::Ok)
+            return nullptr;
+        return result;
     }
-    return icon;
+    if (pixelSize <= 0) return nullptr;
+    const int preferred = pickSize(pixelSize);
+    // Read one native image per slot. Older or partial packs can fall back to 128/48.
+    const int candidates[] = {preferred, 128, 48};
+    for (int i = 0; i < 3; ++i) {
+        const int size = candidates[i];
+        if (i && size == preferred) continue;
+        const std::wstring path = root + L"\\" + std::to_wstring(size) + L"\\" + name + L".png";
+        Gdiplus::Bitmap bitmap(path.c_str());
+        if (bitmap.GetLastStatus() != Gdiplus::Ok) continue;
+        HICON icon = nullptr;
+        if (pixelSize != size && pixelSize <= 512) {
+            Gdiplus::Bitmap scaled(pixelSize, pixelSize, PixelFormat32bppPARGB);
+            if (scaled.GetLastStatus() == Gdiplus::Ok) {
+                bool drawn = false;
+                {
+                    Gdiplus::Graphics g(&scaled);
+                    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+                    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+                    drawn = g.DrawImage(&bitmap, 0, 0, pixelSize, pixelSize) == Gdiplus::Ok;
+                }
+                if (drawn && scaled.GetHICON(&icon) == Gdiplus::Ok && icon) return icon;
+            }
+        }
+        if (bitmap.GetHICON(&icon) == Gdiplus::Ok && icon) return icon;
+    }
+    return nullptr;
 }
 
 } // namespace fc::ui

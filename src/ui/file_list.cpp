@@ -18,6 +18,7 @@
 #include "core/log.hpp"
 #include "core/item_name.hpp"
 #include "ui/icon_pack.hpp"
+#include <vector>
 #include "platform/drag_source.hpp"
 #include "platform/image_size.hpp"
 
@@ -70,58 +71,78 @@ constexpr int kImageBlank = 0;
 constexpr int kImageFolder = 1;
 constexpr int kImageFile = 2; // any type not listed below
 
-// File type icons (assets/icons/<size>/ft_<name>.png), in image list order after kImageFile.
+// One bitmap per distinct design. Matching rules can share any slot.
+constexpr const wchar_t* kArtwork[] = {
+    nullptr, L"folder_a", L"file", L"code", L"database", L"pdf",
+    L"document", L"image", L"audio", L"video", L"archive"
+};
+
+constexpr int artworkSlot(std::wstring_view name)
+{
+    for (int i = kImageFile; i < static_cast<int>(std::size(kArtwork)); ++i) {
+        if (name == kArtwork[i]) return i;
+    }
+    return -1;
+}
+
 // Each list holds extensions or whole file names, lower case, with a space on both sides.
 struct TypeIcon {
-    const wchar_t* icon;
+    int slot;
     const wchar_t* matches;
 };
 
 constexpr TypeIcon kTypeIcons[] = {
-    {L"code", L" py pyw pyi "},
-    {L"code", L" c h "},
-    {L"code", L" cpp cc cxx hpp hh hxx ixx inl "},
-    {L"code", L" cs "},
-    {L"code", L" java jar class "},
-    {L"code", L" js mjs cjs "},
-    {L"code", L" ts mts cts "},
-    {L"code", L" html htm xhtml "},
-    {L"code", L" css scss sass less "},
-    {L"code", L" jsx tsx "},
-    {L"code", L" php "},
-    {L"code", L" rs "},
-    {L"code", L" go "},
-    {L"code", L" rb gemfile "},
-    {L"code", L" swift "},
-    {L"code", L" kt kts "},
-    {L"code", L" dart "},
-    {L"code", L" lua "},
-    {L"code", L" r rmd "},
-    {L"code", L" sh bash zsh bat cmd "},
-    {L"code", L" ps1 psm1 psd1 "},
-    {L"database", L" sql "},
-    {L"code", L" ipynb "},
-    {L"code", L" json jsonc "},
-    {L"code", L" env "},
-    {L"code", L" gitignore gitattributes gitmodules .git "},
-    {L"code", L" dockerfile dockerignore docker-compose.yml compose.yaml "},
-    {L"code", L" makefile cmakelists.txt cmake mk ninja gradle sln vcxproj "},
-    {L"pdf", L" pdf "},
-    {L"document", L" doc docx odt rtf "},
-    {L"document", L" xls xlsx xlsm ods csv tsv "},
-    {L"document", L" ppt pptx odp "},
-    {L"document", L" txt log "},
-    {L"document", L" md markdown "},
-    {L"image", L" png jpg jpeg gif bmp tif tiff webp ico heic "},
-    {L"image", L" svg "},
-    {L"audio", L" mp3 wav flac aac ogg m4a wma "},
-    {L"video", L" mp4 mkv avi mov wmv webm flv "},
-    {L"archive", L" zip rar 7z tar gz bz2 xz iso cab "},
-    {L"file", L" exe msi "},
-    {L"file", L" dll lib so "},
-    {L"database", L" db sqlite sqlite3 mdb accdb "},
-    {L"file", L" ttf otf woff woff2 fon "},
+    {artworkSlot(L"code"), L" py pyw pyi "},
+    {artworkSlot(L"code"), L" c h "},
+    {artworkSlot(L"code"), L" cpp cc cxx hpp hh hxx ixx inl "},
+    {artworkSlot(L"code"), L" cs "},
+    {artworkSlot(L"code"), L" java jar class "},
+    {artworkSlot(L"code"), L" js mjs cjs "},
+    {artworkSlot(L"code"), L" ts mts cts "},
+    {artworkSlot(L"code"), L" html htm xhtml "},
+    {artworkSlot(L"code"), L" css scss sass less "},
+    {artworkSlot(L"code"), L" jsx tsx "},
+    {artworkSlot(L"code"), L" php "},
+    {artworkSlot(L"code"), L" rs "},
+    {artworkSlot(L"code"), L" go "},
+    {artworkSlot(L"code"), L" rb gemfile "},
+    {artworkSlot(L"code"), L" swift "},
+    {artworkSlot(L"code"), L" kt kts "},
+    {artworkSlot(L"code"), L" dart "},
+    {artworkSlot(L"code"), L" lua "},
+    {artworkSlot(L"code"), L" r rmd "},
+    {artworkSlot(L"code"), L" sh bash zsh bat cmd "},
+    {artworkSlot(L"code"), L" ps1 psm1 psd1 "},
+    {artworkSlot(L"database"), L" sql "},
+    {artworkSlot(L"code"), L" ipynb "},
+    {artworkSlot(L"code"), L" json jsonc "},
+    {artworkSlot(L"code"), L" env "},
+    {artworkSlot(L"code"), L" gitignore gitattributes gitmodules .git "},
+    {artworkSlot(L"code"), L" dockerfile dockerignore docker-compose.yml compose.yaml "},
+    {artworkSlot(L"code"), L" makefile cmakelists.txt cmake mk ninja gradle sln vcxproj "},
+    {artworkSlot(L"pdf"), L" pdf "},
+    {artworkSlot(L"document"), L" doc docx odt rtf "},
+    {artworkSlot(L"document"), L" xls xlsx xlsm ods csv tsv "},
+    {artworkSlot(L"document"), L" ppt pptx odp "},
+    {artworkSlot(L"document"), L" txt log "},
+    {artworkSlot(L"document"), L" md markdown "},
+    {artworkSlot(L"image"), L" png jpg jpeg gif bmp tif tiff webp ico heic "},
+    {artworkSlot(L"image"), L" svg "},
+    {artworkSlot(L"audio"), L" mp3 wav flac aac ogg m4a wma "},
+    {artworkSlot(L"video"), L" mp4 mkv avi mov wmv webm flv "},
+    {artworkSlot(L"archive"), L" zip rar 7z tar gz bz2 xz iso cab "},
+    {artworkSlot(L"file"), L" exe msi "},
+    {artworkSlot(L"file"), L" dll lib so "},
+    {artworkSlot(L"database"), L" db sqlite sqlite3 mdb accdb "},
+    {artworkSlot(L"file"), L" ttf otf woff woff2 fon "},
 };
+
+static_assert([] {
+    for (const auto& type : kTypeIcons) {
+        if (type.slot < kImageFile) return false;
+    }
+    return true;
+}());
 
 // Whole name first (Dockerfile, CMakeLists.txt, .git), then the extension.
 int typeImage(const FileEntry& entry)
@@ -139,7 +160,7 @@ int typeImage(const FileEntry& entry)
         }
         for (size_t i = 0; i < std::size(kTypeIcons); ++i) {
             if (std::wstring_view(kTypeIcons[i].matches).find(*key) != std::wstring_view::npos) {
-                return kImageFile + 1 + static_cast<int>(i);
+                return kTypeIcons[i].slot;
             }
         }
     }
@@ -148,9 +169,7 @@ int typeImage(const FileEntry& entry)
 // Name of the icon file for an image list index from typeImage().
 const wchar_t* packName(int image)
 {
-    if (image == kImageFolder) return L"folder_a";
-    if (image == kImageFile) return L"file";
-    return kTypeIcons[image - kImageFile - 1].icon;
+    return kArtwork[image];
 }
 
 // Composites an icon into dest (premultiplied ARGB, side x side) at (x0, y0). DrawIconEx does not write
@@ -213,9 +232,7 @@ void blendIcon(uint32_t* dest, int side, HICON icon, int px, int x0, int y0)
 }
 
 constexpr int kMaxThumbRequests = 256;
-constexpr UINT_PTR kGlowTimer = 0xF10;
 constexpr UINT_PTR kRenameTimer = 0xF11;
-constexpr float kGlowMs = 180.0f;
 
 // Icon size at 96 DPI, in ViewMode order (Details has its own list).
 constexpr int kViewIconSize[] = {128, 96, 48, 20, 20};
@@ -445,7 +462,7 @@ void addPackIcon(HIMAGELIST list, const wchar_t* packName, int size, const wchar
 
 HIMAGELIST makeImageList(int size)
 {
-    HIMAGELIST list = ImageList_Create(size, size, ILC_COLOR32, 3 + static_cast<int>(std::size(kTypeIcons)), 1);
+    HIMAGELIST list = ImageList_Create(size, size, ILC_COLOR32, static_cast<int>(std::size(kArtwork)), 1);
     if (list == nullptr) {
         return nullptr;
     }
@@ -458,14 +475,23 @@ HIMAGELIST makeImageList(int size)
     info.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HBITMAP blank = CreateDIBSection(nullptr, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (blank != nullptr) {
-        ImageList_Add(list, blank, nullptr); // all zero: fully transparent
-        DeleteObject(blank);
+    if (blank && bits) std::memset(bits, 0, static_cast<size_t>(size) * size * 4);
+    const int firstSlot = blank && bits ? ImageList_Add(list, blank, nullptr) : -1;
+    if (blank) DeleteObject(blank);
+    if (firstSlot != kImageBlank) {
+        ImageList_Destroy(list);
+        return nullptr;
     }
-    addPackIcon(list, L"folder_a", size, L"folder", FILE_ATTRIBUTE_DIRECTORY);
-    addPackIcon(list, L"file", size, L"file", FILE_ATTRIBUTE_NORMAL);
-    for (const TypeIcon& type : kTypeIcons) {
-        addPackIcon(list, type.icon, size, L"file", FILE_ATTRIBUTE_NORMAL);
+    for (int slot = kImageFolder; slot < static_cast<int>(std::size(kArtwork)); ++slot) {
+        const bool folder = slot == kImageFolder;
+        addPackIcon(list, packName(slot), size, folder ? L"folder" : L"file",
+                    folder ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL);
+        // Never allow a missing icon to shift subsequent file types.
+        if (ImageList_GetImageCount(list) != slot + 1 &&
+            !ImageList_SetImageCount(list, static_cast<UINT>(slot + 1))) {
+            ImageList_Destroy(list);
+            return nullptr;
+        }
     }
     return list;
 }
@@ -657,7 +683,11 @@ void FileList::setListing(const Listing& listing)
     slowRow_ = -1;
     worker_.reset();
     thumbFirst_ = -1;
-    if (listing.folder != folder_) cancelEdit();
+    if (listing.folder != folder_) {
+        backdrop_.enter();
+        cancelEdit();
+        cache_.clear(); // Retain previews across refreshes of the same folder only.
+    }
     const bool wasBin = isRecycleBin(folder_);
     loadState_ = LoadState::Idle; // new rows replace whatever was pending
     entries_ = listing.entries;
@@ -679,7 +709,6 @@ void FileList::setListing(const Listing& listing)
     }
     dropRow_ = -1;
     hotRow_ = -1;
-    glow_.clear();
     arrange();
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
     // LVSICF_NOSCROLL is only valid in Details and List.
@@ -695,6 +724,7 @@ void FileList::setViewMode(ViewMode mode)
     if (hwnd_ == nullptr || mode == mode_) {
         return;
     }
+    backdrop_.enter();
     endRename(false, false);
     const bool wasDetails = mode_ == ViewMode::Details;
     if (wasDetails) {
@@ -702,7 +732,6 @@ void FileList::setViewMode(ViewMode mode)
     }
     mode_ = mode;
     hotRow_ = -1;
-    glow_.clear();
 
     const HIMAGELIST old = modeIcons_;
     modeIcons_ = nullptr;
@@ -823,7 +852,10 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
     // Freeze painting while the scroll position is rebuilt. Scrolling with redraw on makes
     // the list shift the pixels it already shows (the previous folder's rows), which is the
     // visible "jump down, blank top, then new files" flash. Repaint once at the end instead.
-    SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
+    // App::showListing already freezes the list while swapping folders.
+    // WM_SETREDRAW is a toggle, so only the outer owner may turn it on.
+    const bool ownsRedraw = !redrawSuspended_ && (GetWindowLongPtrW(hwnd_,GWL_STYLE) & WS_VISIBLE);
+    if (ownsRedraw) SendMessageW(hwnd_, WM_SETREDRAW, FALSE, 0);
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
     if (count > 0) {
         // Scrolling shifts the old folder's pixels, so skip it when already on the wanted row (usually row 0).
@@ -846,14 +878,8 @@ void FileList::restoreView(int topIndex, std::wstring_view selectedName)
             }
         }
     }
-    SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
-    RedrawWindow(hwnd_, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
-
-    if (count == 0) {
-        return;
-    }
-    updateHotRow();
-    requestVisible();
+    if (ownsRedraw) SendMessageW(hwnd_, WM_SETREDRAW, TRUE, 0);
+    if (count > 0) requestVisible();
 }
 
 bool FileList::nameRect(int row, RECT& text) const
@@ -1247,6 +1273,14 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
         auto* draw = reinterpret_cast<NMLVCUSTOMDRAW*>(header);
         switch (draw->nmcd.dwDrawStage) {
         case CDDS_PREPAINT:
+            if (backdrop_.active()) {
+                backdrop_.prepare(hwnd_, draw->nmcd.hdc, dpi_, theme_,
+                                  mode_ == ViewMode::Details ? scaledMetrics(dpi_).listHeaderHeight : 0);
+                // A native hot-item redraw can supply an unclipped DC and then
+                // request just one item. Never wipe the other rows in PREPAINT.
+                if (mode_ != ViewMode::Details && loadState_ != LoadState::Loading)
+                    paintTileGaps(draw->nmcd.hdc);
+            }
             if (loadState_ == LoadState::Loading) {
                 drawMessage(draw->nmcd.hdc, L"Loading...", true); // no old rows underneath
                 result = CDRF_SKIPDEFAULT;
@@ -1255,13 +1289,8 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
             }
             break;
         case CDDS_ITEMPREPAINT:
-            if (mode_ == ViewMode::Details) {
-                drawRow(draw->nmcd);
-                result = CDRF_SKIPDEFAULT;
-            } else {
-                drawTile(draw->nmcd); // drawn here so Windows adds no hover box
-                result = CDRF_SKIPDEFAULT;
-            }
+            drawItem(draw->nmcd);
+            result = CDRF_SKIPDEFAULT;
             break;
         case CDDS_POSTPAINT: {
             // The blank space under the last row shows faint column lines; paint it over with the background.
@@ -1278,7 +1307,7 @@ bool FileList::handleNotify(NMHDR* header, LRESULT& result)
                     blank.top = blank.bottom; // cannot tell where the rows end, so leave it alone
                 }
             }
-            if (blank.top < blank.bottom) {
+            if (blank.top < blank.bottom && !backdrop_.paint(draw->nmcd.hdc, blank)) {
                 fillRect(draw->nmcd.hdc, blank, theme_.bg);
             }
             if (entries_.empty() && !folder_.empty()) {
@@ -1438,6 +1467,130 @@ void FileList::drawThumbnail(const NMCUSTOMDRAW& draw, const RECT& icon)
                   SRCCOPY);
 }
 
+// Keep normal WM_PAINT and native hit testing for input, scrolling and layout.
+// Animation is independent. Never deliver a background-only intermediate frame.
+void FileList::animateFrame()
+{
+    if (composing_ || redrawSuspended_ || !backdrop_.active()) return;
+    if (loadState_ != LoadState::Idle || edit_ || GetCapture() ||
+        GetUpdateRect(hwnd_, nullptr, FALSE) || !IsWindowEnabled(hwnd_)) return;
+    RECT client{};
+    GetClientRect(hwnd_, &client);
+    const bool details = mode_ == ViewMode::Details;
+    const int top = details ? scaledMetrics(dpi_).listHeaderHeight : 0;
+    if (client.right <= 0 || client.bottom <= top) return;
+    const int count = static_cast<int>(entries_.size());
+    if (ListView_GetItemCount(hwnd_) != count || !backdrop_.tick(hwnd_)) return;
+    composing_ = true;
+    HDC screen = GetDC(hwnd_);
+    if (screen) {
+        HDC frame = backdrop_.startFrame(hwnd_, screen, dpi_, theme_, top);
+        if (frame) {
+            const int saved = SaveDC(frame);
+            if (saved) {
+                SelectObject(frame, uiFont_);
+                IntersectClipRect(frame, 0, top, client.right, client.bottom);
+                NMCUSTOMDRAW item{};
+                item.hdc = frame;
+                item.dwDrawStage = CDDS_ITEMPREPAINT;
+                bool ready = true;
+                int drawn = 0;
+                if (!count && !folder_.empty()) drawMessage(frame, emptyMessage_, false);
+                // Report and List arrange consecutive items vertically and by
+                // column respectively. The other views use auto-arranged rows.
+                int first = count ? topIndex() : 0;
+                // Include clipped items at the viewport edge if the control
+                // reported the first fully visible item instead.
+                while (first > 0) {
+                    RECT before{};
+                    if (!itemCell(first-1,before)) break;
+                    if (mode_ == ViewMode::List ? before.right<=0 : before.bottom<=top) break;
+                    --first;
+                }
+                for (int i=first; i>=0 && i<count; ++i) {
+                    RECT cell{};
+                    if (!itemCell(i,cell)) { ready=false; break; }
+                    if (mode_ == ViewMode::List ? cell.left>=client.right : cell.top>=client.bottom) break;
+                    if (cell.bottom<=top || cell.right<=0 || cell.left>=client.right) {
+                        if (!drawn && i-first>1024) { ready=false; break; }
+                        continue;
+                    }
+                    item.dwItemSpec = static_cast<DWORD_PTR>(i);
+                    if (details) drawRow(item);
+                    else drawTile(item);
+                    ++drawn;
+                }
+                RestoreDC(frame,saved);
+                if (ready && (drawn || !count) && !GetUpdateRect(hwnd_,nullptr,FALSE))
+                    backdrop_.present(screen);
+            }
+        }
+        ReleaseDC(hwnd_,screen);
+    }
+    composing_ = false;
+}
+
+void FileList::paintTileGaps(HDC dc)
+{
+    if (!paintRegion_) return;
+    const int saved = SaveDC(dc);
+    if (!saved) return;
+    // The list may use a memory DC with a translated origin. Convert the
+    // update region from client to device coordinates without changing it.
+    POINT origin{};
+    HRGN clip = CreateRectRgn(0, 0, 0, 0);
+    if (clip && LPtoDP(dc, &origin, 1) &&
+        CombineRgn(clip, paintRegion_, nullptr, RGN_COPY) != ERROR &&
+        OffsetRgn(clip, origin.x, origin.y) != ERROR &&
+        ExtSelectClipRgn(dc, clip, RGN_AND) != ERROR) {
+        RECT box{};
+        if (GetClipBox(dc, &box) > NULLREGION) backdrop_.paint(dc, box);
+    }
+    if (clip) DeleteObject(clip);
+    RestoreDC(dc, saved);
+}
+
+void FileList::drawItem(const NMCUSTOMDRAW& draw)
+{
+    auto render = [this](const NMCUSTOMDRAW& item) {
+        if (mode_ == ViewMode::Details) drawRow(item);
+        else drawTile(item);
+    };
+    // LVS_EX_DOUBLEBUFFER normally handles this. Some hot/focus changes
+    // draw straight to the window DC. Present those cells in one operation.
+    if (GetObjectType(draw.hdc) != OBJ_DC) {
+        render(draw);
+        return;
+    }
+    RECT cell{}, client{}, visible{};
+    GetClientRect(hwnd_, &client);
+    if (!itemCell(static_cast<int>(draw.dwItemSpec), cell)) return;
+    if (mode_ == ViewMode::Details && backdrop_.active()) {
+        cell.left = 0;
+        cell.right = client.right;
+    }
+    if (!IntersectRect(&visible, &client, &cell)) return;
+    const int width = visible.right - visible.left;
+    const int height = visible.bottom - visible.top;
+    HDC memory = CreateCompatibleDC(draw.hdc);
+    HBITMAP bitmap = memory ? CreateCompatibleBitmap(draw.hdc, width, height) : nullptr;
+    HGDIOBJ old = bitmap ? SelectObject(memory, bitmap) : nullptr;
+    bool presented = false;
+    if (old && SetWindowOrgEx(memory, visible.left, visible.top, nullptr)) {
+        NMCUSTOMDRAW item = draw;
+        item.hdc = memory;
+        SelectObject(memory, uiFont_);
+        fillRect(memory, visible, theme_.bg);
+        render(item);
+        presented = BitBlt(draw.hdc, visible.left, visible.top, width, height,
+                           memory, visible.left, visible.top, SRCCOPY) != FALSE;
+    }
+    if (old) SelectObject(memory, old);
+    if (bitmap) DeleteObject(bitmap);
+    if (memory) DeleteDC(memory);
+    if (!presented) render(draw);
+}
+
 void FileList::drawRow(const NMCUSTOMDRAW& draw)
 {
     const int index = static_cast<int>(draw.dwItemSpec);
@@ -1452,11 +1605,23 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
     const Metrics metrics = scaledMetrics(dpi_);
     const HDC dc = draw.hdc;
     const int saved = SaveDC(dc);
+    // Native hover DCs and animation buffers can inherit different fonts.
+    // Keep glyph metrics and baseline identical on every paint path.
+    SelectObject(dc, uiFont_);
+    SetTextAlign(dc, TA_LEFT | TA_TOP | TA_NOUPDATECP);
+    SetTextCharacterExtra(dc, 0);
 
+    // Cover the unused width beside the last column, on this row alone.
+    if (backdrop_.active()) {
+        RECT band{};
+        GetClientRect(hwnd_, &band);
+        band.top = row.top;
+        band.bottom = row.bottom;
+        if (!backdrop_.paint(dc, band)) fillRect(dc, band, theme_.bg);
+    }
     if (isHeader(index)) {
         fillRect(dc, row, theme_.bg);
         SetBkMode(dc, TRANSPARENT);
-        SelectObject(dc, uiFont_);
         SetTextColor(dc, theme_.accent);
         RECT text{row.left + scale(10), row.top, row.right - metrics.padding, row.bottom};
         DrawTextW(dc, entry.name.c_str(), static_cast<int>(entry.name.size()), &text,
@@ -1474,24 +1639,26 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
     const bool listFocused = GetFocus() == hwnd_;
     const bool ring = dropTarget || (listFocused && (state & LVIS_FOCUSED) != 0);
 
-    fillRect(dc, row, theme_.bg);
+    if (!backdrop_.active()) fillRect(dc, row, theme_.bg);
     RECT pill = row;
     InflateRect(&pill, -scale(2), -scale(2));
     COLORREF fill = theme_.bg;
     if (selected) {
-        fill = listFocused ? theme_.selection : theme_.selectionInactive;
+        fill = blend(theme_.bg, theme_.accent, listFocused ? 7 : 4);
     } else if (dropTarget) {
-        fill = theme_.selection;
-    } else if (index == hotRow_) {
+        fill = blend(theme_.bg, theme_.accent, 12);
+    } else if (!backdrop_.pro() && index == hotRow_) {
         fill = theme_.hover;
     }
     if (fill != theme_.bg || ring) {
-        roundRect(dc, pill, metrics.cornerRadius, fill, ring ? theme_.accent : fill, metrics.focusRingWidth);
+        const int tint = dropTarget ? 65 : (ring ? 38 : (listFocused ? 22 : 15));
+        const COLORREF edge = (ring || selected) ? blend(theme_.bg, theme_.accent, tint) : fill;
+        roundRect(dc, pill, metrics.cornerRadius, fill, edge, metrics.focusRingWidth);
     }
     if (selected) {
         const RECT bar{pill.left, pill.top + scale(4), pill.left + metrics.accentBarWidth,
                        pill.bottom - scale(4)};
-        fillRect(dc, bar, theme_.accent);
+        fillRect(dc, bar, blend(theme_.bg, theme_.accent, 58));
     }
 
     SetBkMode(dc, TRANSPARENT);
@@ -1527,6 +1694,12 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
         const std::wstring value = column == 0              ? displayName(entry)
                                    : id == kDimensionsColumn ? dimensionsText(entry, true)
                                                              : cellText(entry, id);
+        // Use a constant surface under the glyphs so moving background
+        // characters cannot change the antialiased edges of the label.
+        if (backdrop_.active()) {
+            SetBkColor(dc, fill);
+            SetBkMode(dc, OPAQUE);
+        }
         SetTextColor(dc, column == 0 ? theme_.text : theme_.textMuted);
         DrawTextW(dc, value.c_str(), static_cast<int>(value.size()), &text,
                   DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX |
@@ -1537,9 +1710,9 @@ void FileList::drawRow(const NMCUSTOMDRAW& draw)
                                               (entry.size - std::min(entry.freeBytes, entry.size)) / entry.size);
             const RECT track{text.left, row.bottom - scale(9), text.right, row.bottom - scale(5)};
             fillRect(dc, track, blend(theme_.bg, theme_.textMuted, 35));
-            RECT fill = track;
-            fill.right = track.left + used;
-            fillRect(dc, fill, used * 10 > width * 9 ? RGB(232, 72, 72) : theme_.accent); // red above 90%
+            RECT usedBar = track;
+            usedBar.right = track.left + used;
+            fillRect(dc, usedBar, used * 10 > width * 9 ? RGB(232, 72, 72) : theme_.accent); // red above 90%
         }
         RestoreDC(dc, cellState);
     }
@@ -1561,6 +1734,11 @@ void FileList::drawTile(const NMCUSTOMDRAW& draw)
     const Metrics metrics = scaledMetrics(dpi_);
     const HDC dc = draw.hdc;
     const int saved = SaveDC(dc);
+    // Native hover DCs and animation buffers can inherit different fonts.
+    // Keep glyph metrics and baseline identical on every paint path.
+    SelectObject(dc, uiFont_);
+    SetTextAlign(dc, TA_LEFT | TA_TOP | TA_NOUPDATECP);
+    SetTextCharacterExtra(dc, 0);
 
     const UINT state = ListView_GetItemState(hwnd_, index, LVIS_SELECTED | LVIS_FOCUSED | LVIS_DROPHILITED);
     const bool selected = (state & LVIS_SELECTED) != 0;
@@ -1569,15 +1747,17 @@ void FileList::drawTile(const NMCUSTOMDRAW& draw)
     const bool ring = dropTarget || (listFocused && (state & LVIS_FOCUSED) != 0);
 
     // Hover draws no box; only selection and drag targets do.
-    fillRect(dc, bounds, theme_.bg);
+    if (!backdrop_.paint(dc, bounds)) fillRect(dc, bounds, theme_.bg);
     COLORREF fill = theme_.bg;
     if (selected) {
-        fill = listFocused ? theme_.selection : theme_.selectionInactive;
+        fill = blend(theme_.bg, theme_.accent, listFocused ? 7 : 4);
     } else if (dropTarget) {
-        fill = theme_.selection;
+        fill = blend(theme_.bg, theme_.accent, 12);
     }
     if (fill != theme_.bg || ring) {
-        roundRect(dc, bounds, metrics.cornerRadius, fill, ring ? theme_.accent : fill, metrics.focusRingWidth);
+        const int tint = dropTarget ? 65 : (ring ? 38 : (listFocused ? 22 : 15));
+        const COLORREF edge = (ring || selected) ? blend(theme_.bg, theme_.accent, tint) : fill;
+        roundRect(dc, bounds, metrics.cornerRadius, fill, edge, metrics.focusRingWidth);
     }
 
     const int image = wantsThumbnail(entry) && cache_.find(entry.path, entry.modified) != nullptr
@@ -1593,8 +1773,6 @@ void FileList::drawTile(const NMCUSTOMDRAW& draw)
     ImageList_Draw(modeIcons_, image, dc, art.left, art.top, ILD_TRANSPARENT);
     drawThumbnail(draw, art);
 
-    const auto lit = glow_.find(index);
-    const float strength = lit == glow_.end() ? 0.0f : lit->second;
     const COLORREF faintTeal = blend(theme_.text, theme_.accent, 55);
     RECT text{bounds.left + metrics.padding, label.top, bounds.right - metrics.padding, label.bottom};
     if (!below) {
@@ -1602,37 +1780,14 @@ void FileList::drawTile(const NMCUSTOMDRAW& draw)
         text.top = bounds.top;
         text.bottom = bounds.bottom;
     }
-    SelectObject(dc, uiFont_);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, blend(theme_.text, faintTeal, static_cast<int>(strength * 100.0f)));
+    if (backdrop_.active()) SetBkColor(dc, fill);
+    SetBkMode(dc, backdrop_.active() ? OPAQUE : TRANSPARENT);
+    SetTextColor(dc, !backdrop_.pro() && index == hotRow_ ? faintTeal : theme_.text);
     const std::wstring shown = displayName(entry);
     DrawTextW(dc, shown.c_str(), static_cast<int>(shown.size()), &text,
               DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX |
                   (below ? DT_CENTER | DT_TOP : DT_LEFT | DT_VCENTER));
     RestoreDC(dc, saved);
-}
-
-// Fades the hovered name in and the others out, by the time that really passed.
-void FileList::stepGlow()
-{
-    const ULONGLONG now = GetTickCount64();
-    BOOL animate = TRUE; // false when the user has turned animations off in Windows
-    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
-    const float step = animate ? static_cast<float>(now - glowTick_) / kGlowMs : 1.0f;
-    glowTick_ = now;
-
-    bool moving = false;
-    for (auto it = glow_.begin(); it != glow_.end();) {
-        const float target = it->first == hotRow_ ? 1.0f : 0.0f;
-        float& value = it->second;
-        value = target > value ? std::min(value + step, target) : std::max(value - step, target);
-        invalidateRow(it->first);
-        moving = moving || value != target;
-        it = value == 0.0f && target == 0.0f ? glow_.erase(it) : std::next(it);
-    }
-    if (!moving) {
-        KillTimer(hwnd_, kGlowTimer);
-    }
 }
 
 void FileList::drawMessage(HDC dc, const wchar_t* text, bool fill)
@@ -1643,7 +1798,7 @@ void FileList::drawMessage(HDC dc, const wchar_t* text, bool fill)
         area.top += scaledMetrics(dpi_).listHeaderHeight;
     }
     const int saved = SaveDC(dc);
-    if (fill) {
+    if (fill && !backdrop_.paint(dc, area)) {
         fillRect(dc, area, theme_.bg);
     }
     SelectObject(dc, uiFont_);
@@ -1677,22 +1832,17 @@ void FileList::invalidateRow(int row)
 
 void FileList::setHotRow(int row)
 {
+    if (backdrop_.pro()) return;
     if (row != hotRow_) {
         invalidateRow(hotRow_);
         hotRow_ = row;
         invalidateRow(hotRow_);
-        if (mode_ != ViewMode::Details) {
-            if (row >= 0) {
-                glow_.try_emplace(row, 0.0f);
-            }
-            glowTick_ = GetTickCount64();
-            SetTimer(hwnd_, kGlowTimer, USER_TIMER_MINIMUM, nullptr);
-        }
     }
 }
 
 void FileList::updateHotRow()
 {
+    if (backdrop_.pro()) return;
     POINT cursor{};
     GetCursorPos(&cursor);
     const bool over = WindowFromPoint(cursor) == hwnd_;
@@ -1734,18 +1884,17 @@ void FileList::paintHeader(HWND header)
         if (!Header_GetItemRect(header, i, &item)) {
             continue;
         }
-        if (i == headerPressed_ || i == headerHot_) {
-            const COLORREF hover = i == headerPressed_ ? theme_.selectionInactive : theme_.hover;
-            fillRect(dc, item, blend(theme_.bg, hover, 50));
-        }
+        // Keep one continuous canvas with the file rows. Only the label reacts.
+        const COLORREF labelColor = i == headerPressed_ ? theme_.accent :
+                                    i == headerHot_ ? theme_.text : theme_.textMuted;
         const RECT divider{item.right - line, item.top + metrics.padding, item.right,
                            item.bottom - metrics.padding};
-        fillRect(dc, divider, blend(theme_.bg, theme_.border, 42));
+        fillRect(dc, divider, blend(theme_.bg, theme_.border, 32));
 
         RECT text{item.left + (i == 0 ? scale(10) : metrics.padding), item.top,
                   item.right - metrics.padding, item.bottom};
         const bool right = kColumns[cols_[i]].format == LVCFMT_RIGHT;
-        SetTextColor(dc, theme_.textMuted);
+        SetTextColor(dc, labelColor);
         if (cols_[i] == static_cast<int>(sortSpec_.column)) {
             // Chevron sits on the side opposite the text alignment, so the two never overlap.
             RECT arrow = text;
@@ -1761,7 +1910,7 @@ void FileList::paintHeader(HWND header)
             DrawTextW(dc, sortSpec_.direction == SortDirection::Asc ? L"\xE70E" : L"\xE70D", 1, &arrow,
                       DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
             SelectObject(dc, old);
-            SetTextColor(dc, theme_.textMuted);
+            SetTextColor(dc, labelColor);
         }
         SelectObject(dc, uiFont_);
         DrawTextW(dc, columnTitle(cols_[i], folder_), -1, &text,
@@ -1778,7 +1927,7 @@ void FileList::paintHeader(HWND header)
     const LONG y = client.bottom - line;
     fillRect(dc, {client.left, y, client.right, client.bottom}, theme_.bg);
     if (right > left) {
-        const COLORREF ink = blend(theme_.bg, theme_.border, 82);
+        const COLORREF ink = blend(theme_.bg, theme_.border, 60);
         fillRect(dc, {left + fade, y, right - fade, client.bottom}, ink);
         for (LONG i = 0; i < fade; ++i) {
             const int t = static_cast<int>(100 * i / fade);
@@ -1981,7 +2130,6 @@ void FileList::applySort(SortSpec spec)
 {
     sortSpec_ = spec;
     hotRow_ = -1;
-    glow_.clear();
     arrange();
     // shortcut: selection is cleared on sort, since rows move; keep it by path if users miss it.
     ListView_SetItemState(hwnd_, -1, 0, LVIS_SELECTED);
@@ -2287,6 +2435,27 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         return handled;
     }
     switch (message) {
+    case WM_ERASEBKGND:
+        // Do not flash a solid colour on the screen before the composite.
+        // Preserve the native erase path for offscreen buffers and plain lists.
+        if (self->backdrop_.active() && GetObjectType(reinterpret_cast<HDC>(wParam)) == OBJ_DC)
+            return 1;
+        break;
+    case WM_PAINT: {
+        // Capture before the list's BeginPaint validates the update region.
+        HRGN region = self->backdrop_.active() && self->mode_ != ViewMode::Details
+            ? CreateRectRgn(0, 0, 0, 0) : nullptr;
+        if (region && GetUpdateRgn(hwnd, region, FALSE) <= NULLREGION) {
+            DeleteObject(region);
+            region = nullptr;
+        }
+        HRGN outer = self->paintRegion_;
+        self->paintRegion_ = region;
+        const LRESULT painted = DefSubclassProc(hwnd, message, wParam, lParam);
+        self->paintRegion_ = outer;
+        if (region) DeleteObject(region);
+        return painted;
+    }
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
     case WM_RBUTTONDOWN:
@@ -2298,15 +2467,25 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         }
         break;
     case WM_MOUSEMOVE: {
+        // Pro reads the pointer for parallax on its own clock. A passive
+        // mouse move must not start either custom or native hot-item drawing.
+        // Captured moves and pressed buttons still go to the native list.
+        if (self->backdrop_.pro()) {
+            constexpr WPARAM buttons=MK_LBUTTON|MK_RBUTTON|MK_MBUTTON|MK_XBUTTON1|MK_XBUTTON2;
+            if (!(wParam & buttons) && GetCapture()!=hwnd) return 0;
+            break;
+        }
         self->setHotRow(self->rowAtClient({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
         TrackMouseEvent(&track);
         break;
     }
     case WM_SETREDRAW: {
+        self->redrawSuspended_ = wParam == FALSE;
         const LRESULT result = DefSubclassProc(hwnd, message, wParam, lParam);
         if (wParam != FALSE) {
-            self->updateHotRow(); // the list counts as hidden while redraw is off
+            self->updateHotRow();
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_NOERASE);
         }
         return result;
     }
@@ -2314,8 +2493,8 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         self->setHotRow(-1);
         break;
     case WM_TIMER:
-        if (wParam == kGlowTimer) {
-            self->stepGlow();
+        if (wParam == Backdrop::timer) {
+            self->animateFrame();
             return 0;
         }
         break;
@@ -2403,6 +2582,7 @@ LRESULT CALLBACK FileList::subclassProc(HWND hwnd, UINT message, WPARAM wParam, 
         }
         break;
     case WM_NCDESTROY:
+        self->backdrop_.configure(hwnd, {});
         self->releaseDropTarget();
         DeleteObject(self->editBrush_); // the edit child is already gone
         self->editBrush_ = nullptr;

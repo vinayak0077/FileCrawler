@@ -22,7 +22,7 @@ namespace fs = std::filesystem;
 constexpr UINT ready = WM_APP + 51;
 constexpr int field = 101, folders = 102, parent = 103, make = 104, openAfter = 105,
               browse = 106, level = 107, note = 108, go = 109, drivesButton = 110,
-              beside = 111, resetPath = 112, location = 113;
+              beside = 111, resetPath = 112, location = 113, keepDates = 114;
 
 bool recyclePath(const fs::path& path)
 {
@@ -189,6 +189,9 @@ class Options final : public Form {
             add(L"STATIC", L"", note, 16, 284, 488, 20, SS_ENDELLIPSIS | SS_NOPREFIX);
             add(L"BUTTON", L"Open folder after extraction", openAfter, 16, 314, 270, 28,
                 BS_AUTOCHECKBOX | WS_TABSTOP);
+            add(L"BUTTON", L"Keep ZIP dates on replaced files", keepDates, 16, 343, 284, 26,
+                BS_AUTOCHECKBOX | WS_TABSTOP);
+            CheckDlgButton(dlg, keepDates, op.preserveReplacementTimes ? BST_CHECKED : BST_UNCHECKED);
             worker = std::thread([this] { loop(); });
             suggested();
         } else {
@@ -200,8 +203,8 @@ class Options final : public Form {
             const auto start = op.destination.find_last_of(L"\\/") + 1;
             SendMessageW(edit, EM_SETSEL, start, op.destination.size() - 4);
         }
-        button(extract ? L"Extract" : L"Create", IDOK, extract ? 304 : 264, extract ? 312 : 120, 96, true);
-        button(L"Cancel", IDCANCEL, extract ? 408 : 368, extract ? 312 : 120, 96);
+        button(extract ? L"Extract" : L"Create", IDOK, extract ? 304 : 264, extract ? 338 : 120, 96, true);
+        button(L"Cancel", IDCANCEL, extract ? 408 : 368, extract ? 338 : 120, 96);
     }
     bool event(UINT msg, WPARAM wp, LPARAM) override
     {
@@ -223,7 +226,7 @@ class Options final : public Form {
         }
         if (msg != WM_COMMAND) return false;
         const auto id = LOWORD(wp);
-        if (id == field || id == level || id == openAfter) return false;
+        if (id == field || id == level || id == openAfter || id == keepDates) return false;
         Path path = read(field);
         if (id == folders || (id == IDOK && extract && GetFocus() == GetDlgItem(dlg, folders))) {
             if (id == folders && HIWORD(wp) != LBN_DBLCLK && HIWORD(wp) != LBN_SELCHANGE) return false;
@@ -278,7 +281,10 @@ class Options final : public Form {
                 MessageDialog::show(dlg, L"Choose a destination outside the Recycle Bin.", theme, true);
                 return true;
             }
-            if (extract) op.openAfter = IsDlgButtonChecked(dlg, openAfter) == BST_CHECKED;
+            if (extract) {
+                op.openAfter = IsDlgButtonChecked(dlg, openAfter) == BST_CHECKED;
+                op.preserveReplacementTimes = IsDlgButtonChecked(dlg, keepDates) == BST_CHECKED;
+            }
             else {
                 if (fs::path(path).filename().empty()) {
                     MessageDialog::show(dlg, L"Enter an archive filename.", theme, true);
@@ -451,7 +457,7 @@ bool archiveOptions(HWND owner, const Theme& theme, FileOp& op)
 {
     const bool extract = op.kind == FileOpKind::Extract;
     return Options(theme, op).run(owner, extract ? L"Extract ZIP" : L"Create ZIP",
-                                   extract ? 520 : 480, extract ? 358 : 166, field) == IDOK;
+                                   extract ? 520 : 480, extract ? 386 : 166, field) == IDOK;
 }
 Choice reviewFiles(HWND owner, const Theme& theme, const Path& folder, ConflictFiles& rows)
 {

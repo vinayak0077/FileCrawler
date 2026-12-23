@@ -485,7 +485,8 @@ void TabStrip::paint() {
         HGDIOBJ oldBitmap = SelectObject(mem, bitmap);
         HGDIOBJ oldFont = SelectObject(mem, uiFont_);
 
-        fillRect(mem, client, theme_.surface);
+        if(theme_.glass) frostSurface(mem,client,theme_);
+        else fillRect(mem, client, theme_.surface);
         SetBkMode(mem, TRANSPARENT);
 
         const int saved = SaveDC(mem);

@@ -91,6 +91,12 @@
     <ClCompile Include="V:\codes\FileCrawler\src\ui\address_bar.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\ascii_scene.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\backdrop.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="V:\codes\FileCrawler\src\ui\command_bar.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -124,6 +130,9 @@
     <ClCompile Include="V:\codes\FileCrawler\src\ui\operation_dialogs.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\performance.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="V:\codes\FileCrawler\src\ui\preview_pane.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -137,6 +146,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="V:\codes\FileCrawler\src\ui\sidebar.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="V:\codes\FileCrawler\src\ui\split_view.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="V:\codes\FileCrawler\src\ui\tab_strip.cpp">

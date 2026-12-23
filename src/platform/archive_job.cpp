@@ -469,7 +469,9 @@ void unpack(const FileOp& op, OpJob& job)
             }
             require(bytes == size, L"Truncated ZIP entry.");
             check(job);
-            if (const auto ticks = archiveTime(e)) {
+            // A ZIP may predate the local object files even when its contents changed.
+            // Leave the staging file's own write time in place for project updates.
+            if (const auto ticks = archiveTime(e); ticks && (!replace || op.preserveReplacementTimes)) {
                 FILETIME ft{static_cast<DWORD>(ticks), static_cast<DWORD>(ticks >> 32)};
                 SetFileTime(output.get(), nullptr, nullptr, &ft);
             }

@@ -975,6 +975,7 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
     };
     window_.commandBar().onShowOptions = [this](bool hidden, bool extensions) {
         ui::FileList& list = window_.fileList();
+        window_.paneOptions(hidden,extensions);
         list.setShowHidden(hidden);
         list.setShowExtensions(extensions);
         window_.commandBar().setShowOptions(hidden, extensions);
@@ -1065,6 +1066,23 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
         }
     };
 
+    window_.onPanePaste = [this](const Path& destination) {
+        if (running_ || destination.empty()) return;
+        FileOp op;
+        bool cut=false;
+        if (!platform::getClipboardFiles(window_.handle(),op.sources,cut) || op.sources.empty()) return;
+        op.kind=cut?FileOpKind::Move:FileOpKind::Copy;
+        op.destination=destination;
+        if (cut) op.clipboardSequence=GetClipboardSequenceNumber();
+        runOperation(std::move(op),cut?L"Moving...":L"Copying...");
+    };
+    window_.setPerformance(ui::Performance::decode(loadSetting(L"performanceV1")));
+    window_.onPerformanceChanged = [this](const ui::Performance& value) {
+        if (auto saved = saveSetting(L"performanceV1", value.encode()); !saved.ok()) {
+            showError(saved.error().message, saved.error().win32);
+        }
+    };
+
     window_.setCrawlerKeepsFile(loadSetting(L"crawlerKeepsFile") == L"1");
     window_.onCrawlerKeepsFileChanged = [this](bool keep) {
         if (auto saved = saveSetting(L"crawlerKeepsFile", keep ? L"1" : L"0"); !saved.ok()) {
@@ -1074,6 +1092,7 @@ Result<void> App::start(HINSTANCE instance, int showCommand, const Path& folder)
 
     const bool showHidden = loadSetting(L"showHidden") == L"1"; // default: off
     const bool showExtensions = loadSetting(L"showExtensions") != L"0"; // default: on
+    window_.paneOptions(showHidden,showExtensions);
     window_.fileList().setShowHidden(showHidden);
     window_.fileList().setShowExtensions(showExtensions);
     window_.commandBar().setShowOptions(showHidden, showExtensions);
@@ -1086,6 +1105,7 @@ int App::run()
 {
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        if (window_.paneKey(message)) continue;
         auto& panel = window_.statusBar().transfers;
         if (panel.key(message)) continue;
         if (message.message == WM_KEYDOWN && message.wParam == 'J' && GetKeyState(VK_CONTROL) < 0 &&
@@ -1188,11 +1208,10 @@ void App::setTheme(const ui::Theme& theme)
         }
     };
     apply(window_.fileList());
-    apply(window_.tabStrip());
+    // applyWindowChrome styles the tab strip, sidebar and command bar together.
     apply(window_.addressBar());
     apply(window_.searchBox());
-    apply(window_.commandBar());
-    apply(window_.sidebar());
+
     [&apply](auto& window) {
         if constexpr (requires { window.statusBar(); }) {
             apply(window.statusBar());
@@ -2648,6 +2667,7 @@ void App::finishOperation()
     if (worker_.joinable()) {
         worker_.join(); // the worker has already posted its last message
     }
+    window_.refreshPane();
     if (isTransfer(running_->op.kind)) {
         auto& job = running_->job;
         std::wstring state = job.result.ok() ? L"Done" :
@@ -2661,7 +2681,10 @@ void App::finishOperation()
         } else if (job.skipped) state += L" (" + std::to_wstring(job.skipped) + L" skipped)";
         if (!job.result.ok() && job.completed) state += L" (" + std::to_wstring(job.completed) + L" completed)";
         if (job.result.ok() && running_->op.kind == FileOpKind::Restore) state = L"Sent to Windows";
-        window_.statusBar().transfers.finish(state + L"   " + running_->title);
+        auto receipt = state + L"   " + running_->title;
+        if (running_->op.kind == FileOpKind::Extract)
+            receipt += L"  ->  " + running_->op.destination;
+        window_.statusBar().transfers.finish(receipt);
     } else progress_.hide();
 
     if (!running_->submitted) {

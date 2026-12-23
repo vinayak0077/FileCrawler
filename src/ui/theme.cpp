@@ -137,3 +137,22 @@ COLORREF blend(COLORREF a, COLORREF b, int percentOfB)
 }
 
 } // namespace fc::ui
+namespace fc::ui {
+// A tinted edge and a soft wash behind opaque child controls. DWM supplies
+// the window material separately on systems with backdrop support.
+void frostSurface(HDC dc,const RECT& r,const Theme& theme) {
+    const int saved=SaveDC(dc);
+    auto brush=static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const COLORREF top=blend(blend(theme.surface,theme.accent,7),theme.text,theme.isDark?5:2);
+    const COLORREF bottom=blend(theme.surface,theme.accent,2);
+    const int height=r.bottom-r.top;
+    for(int i=0;i<32;++i) {
+        RECT band{r.left,r.top+i*height/32,r.right,r.top+(i+1)*height/32};
+        SetDCBrushColor(dc,blend(top,bottom,100*i/31));
+        FillRect(dc,&band,brush);
+    }
+    SetDCBrushColor(dc,blend(top,theme.text,12));
+    FrameRect(dc,&r,brush);
+    RestoreDC(dc,saved);
+}
+}

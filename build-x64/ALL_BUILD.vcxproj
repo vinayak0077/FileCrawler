@@ -198,6 +198,10 @@ if %errorlevel% neq 0 goto :VCEnd</Command>
       <Project>{2279869B-8A7B-3DED-A3B0-A840EDA31EA2}</Project>
       <Name>FileCrawlerNameTests</Name>
     </ProjectReference>
+    <ProjectReference Include="V:\codes\FileCrawler\build-x64\FileCrawlerSceneTests.vcxproj">
+      <Project>{E36593BB-5E59-3DF6-B24F-C2A4F560A6B1}</Project>
+      <Name>FileCrawlerSceneTests</Name>
+    </ProjectReference>
     <ProjectReference Include="V:\codes\FileCrawler\build-x64\FileCrawlerTests.vcxproj">
       <Project>{8B9279A7-3C90-34A9-8C8A-AF01601059BA}</Project>
       <Name>FileCrawlerTests</Name>

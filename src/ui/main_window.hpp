@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <future>
 
 #include "core/result.hpp"
 #include "ui/address_bar.hpp"
@@ -82,6 +83,12 @@ public:
     // The settings page takes the place of the file list and preview pane.
     void setSettingsVisible(bool visible);
     bool settingsVisible() const { return settingsVisible_; }
+    void setPerformance(Performance p);
+    std::function<void(const Performance&)> onPerformanceChanged;
+    bool paneKey(MSG& msg);
+    void refreshPane();
+    void paneOptions(bool hidden, bool extensions);
+    std::function<void(const Path&)> onPanePaste;
     void showTools(); // opens Settings on its Tools section
     void applyWindowChrome(const Theme& theme);
     // ProjectCrawler option: also save the map in the mapped folder, not only copy it.
@@ -126,6 +133,31 @@ private:
     Layout layout_{};
     bool previewVisible_ = false;
     bool settingsVisible_ = false;
+    static constexpr int perfId = 7100;
+    enum Control { PerformanceLink, Pro, Split, Glass, Fluid, Depth, Animate, Background, Fps, Pause,
+                   Opacity, Speed, Size, ControlCount };
+    HWND perf_[ControlCount]{};
+    Performance performance_;
+    bool acrylic_=false;
+    bool performancePage_ = false;
+    void refreshPerformance();
+    void changePerformance(int control);
+    void layoutPerformance(int dpi, LONG left, LONG right, LONG top, LONG bottom);
+    void drawPerformance(const DRAWITEMSTRUCT& item) const;
+    LRESULT drawSlider(const NMCUSTOMDRAW& draw) const;
+    static constexpr int paneUpId=7200, paneRefreshId=7201, paneTimer=7202;
+    FileList rightList_;
+    AddressBar rightAddress_;
+    IconButton paneUp_, paneRefresh_;
+    bool paneCreated_=false, paneVisible_=false, paneFailed_=false;
+    bool paneHidden_=false, paneExtensions_=true, reloadPane_=false;
+    RECT paneRect_{};
+    std::future<Result<Listing>> paneRead_;
+    void openPaneFolder(Path path);
+    void finishPaneRead();
+    void layoutPane(RECT& list,int dpi);
+    void paneCommand(int id);
+    void stylePane();
     bool crawlerPage_ = false; // Settings > ProjectCrawler instead of the Tools list
     HWND toolButton_ = nullptr; // "ProjectCrawler" on the Tools list, "Back" on its page
     HWND firstOption_ = nullptr;

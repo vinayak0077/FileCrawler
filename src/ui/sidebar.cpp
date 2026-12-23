@@ -677,7 +677,8 @@ void Sidebar::paint(HDC dc, const RECT& clip)
 {
     RECT client{};
     GetClientRect(hwnd_, &client);
-    fillRect(dc, client, theme_.surface);
+    if(theme_.glass) frostSurface(dc,client,theme_);
+    else fillRect(dc, client, theme_.surface);
     SetBkMode(dc, TRANSPARENT);
     const bool focused = GetFocus() == hwnd_;
     const Metrics& m = metrics_;

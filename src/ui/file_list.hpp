@@ -4,7 +4,6 @@
 #include <commctrl.h>
 
 #include <functional>
-#include <map>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -18,6 +17,7 @@
 #include "core/thumbnail_cache.hpp"
 #include "platform/drop_target.hpp"
 #include "ui/theme.hpp"
+#include "ui/backdrop.hpp"
 #include "ui/thumb_worker.hpp"
 
 namespace fc::ui {
@@ -33,6 +33,11 @@ enum class GroupBy { None, Name, Modified, Type, Size };
 
 class FileList {
 public:
+    void setPerformance(Performance p) {
+        if (p.pro) hotRow_ = -1;
+        backdrop_.configure(hwnd_,p);
+    }
+    void syncAnimation() { backdrop_.sync(hwnd_); }
     FileList() = default;
     FileList(const FileList&) = delete;
     FileList& operator=(const FileList&) = delete;
@@ -127,6 +132,14 @@ public:
     std::function<void()> onForward;
 
 private:
+    Backdrop backdrop_;
+    // Only a real WM_PAINT owns a region. Direct hot-item notifications do not.
+    HRGN paintRegion_ = nullptr;
+    bool redrawSuspended_ = false;
+    void drawItem(const NMCUSTOMDRAW& draw);
+    void animateFrame();
+    bool composing_ = false;
+    void paintTileGaps(HDC dc);
     static LRESULT CALLBACK subclassProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
                                          UINT_PTR subclassId, DWORD_PTR refData);
     void fillDispInfo(NMLVDISPINFOW& info);
@@ -164,7 +177,6 @@ private:
     int scale(int value) const { return MulDiv(value, dpi_, 96); }
     void drawRow(const NMCUSTOMDRAW& draw);
     void drawTile(const NMCUSTOMDRAW& draw); // one item in the views other than Details
-    void stepGlow();
     bool itemCell(int row, RECT& cell) const; // the whole area an item is drawn in
     const wchar_t* emptyMessage_ = L"This folder is empty";
     void drawMessage(HDC dc, const wchar_t* text, bool fill);
@@ -218,8 +230,6 @@ private:
         uint32_t height;
     };
     std::unordered_map<std::wstring, Dimensions> dims_; // bounded by kDimsCacheMax
-    std::map<int, float> glow_; // hover strength (0..1) of the names still lit or fading
-    ULONGLONG glowTick_ = 0;
     HFONT uiFont_ = nullptr;
     HFONT chevronFont_ = nullptr;
     int hotRow_ = -1;

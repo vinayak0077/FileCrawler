@@ -24,6 +24,7 @@ struct Theme {
     COLORREF selectionInactive;
     COLORREF danger;
     bool isDark;
+    bool glass = false;
 
     static const Theme& light();
     static const Theme& dark();
@@ -44,6 +45,7 @@ struct Metrics {
     int accentBarWidth, tabLineHeight, focusRingWidth;
 };
 
+void frostSurface(HDC dc,const RECT& r,const Theme& theme);
 Metrics scaledMetrics(int dpi);
 // The caller owns the returned font and must DeleteObject it.
 HFONT createUiFont(int dpi);

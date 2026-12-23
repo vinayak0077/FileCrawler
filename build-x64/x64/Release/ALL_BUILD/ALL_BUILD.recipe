@@ -23,6 +23,9 @@
       <FullPath>V:\codes\FileCrawler\build-x64\Release\FileCrawlerNameTests.exe</FullPath>
     </ProjectOutput>
     <ProjectOutput>
+      <FullPath>V:\codes\FileCrawler\build-x64\Release\FileCrawlerSceneTests.exe</FullPath>
+    </ProjectOutput>
+    <ProjectOutput>
       <FullPath>V:\codes\FileCrawler\build-x64\Release\FileCrawlerTests.exe</FullPath>
     </ProjectOutput>
     <ProjectOutput>

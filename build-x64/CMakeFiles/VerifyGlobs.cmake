@@ -82,6 +82,8 @@ endif()
 file(GLOB NEW_GLOB LIST_DIRECTORIES true "V:/codes/FileCrawler/src/ui/*.cpp")
 set(OLD_GLOB
   "V:/codes/FileCrawler/src/ui/address_bar.cpp"
+  "V:/codes/FileCrawler/src/ui/ascii_scene.cpp"
+  "V:/codes/FileCrawler/src/ui/backdrop.cpp"
   "V:/codes/FileCrawler/src/ui/command_bar.cpp"
   "V:/codes/FileCrawler/src/ui/dialog.cpp"
   "V:/codes/FileCrawler/src/ui/file_list.cpp"
@@ -93,11 +95,13 @@ set(OLD_GLOB
   "V:/codes/FileCrawler/src/ui/message_dialog.cpp"
   "V:/codes/FileCrawler/src/ui/notification.cpp"
   "V:/codes/FileCrawler/src/ui/operation_dialogs.cpp"
+  "V:/codes/FileCrawler/src/ui/performance.cpp"
   "V:/codes/FileCrawler/src/ui/preview_pane.cpp"
   "V:/codes/FileCrawler/src/ui/progress_dialog.cpp"
   "V:/codes/FileCrawler/src/ui/properties_dialog.cpp"
   "V:/codes/FileCrawler/src/ui/search_box.cpp"
   "V:/codes/FileCrawler/src/ui/sidebar.cpp"
+  "V:/codes/FileCrawler/src/ui/split_view.cpp"
   "V:/codes/FileCrawler/src/ui/tab_strip.cpp"
   "V:/codes/FileCrawler/src/ui/theme.cpp"
   "V:/codes/FileCrawler/src/ui/thumb_worker.cpp"

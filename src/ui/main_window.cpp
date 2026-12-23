@@ -102,6 +102,21 @@ Result<void> MainWindow::create(HINSTANCE instance)
         return CreateWindowExW(0, L"BUTTON", text, WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd_,
                                reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
     };
+    INITCOMMONCONTROLSEX bars{sizeof(INITCOMMONCONTROLSEX), ICC_BAR_CLASSES};
+    InitCommonControlsEx(&bars);
+    const wchar_t* labels[] = {L"Performance", L"FileCrawler Pro", L"Split view", L"Frosted glass",
+                               L"Smooth transitions", L"Background depth", L"Animated background",
+                               L"Choose background", L"Frame rate", L"Pause when minimised", L"Opacity", L"Speed", L"Size"};
+    for (int i=0; i<ControlCount; ++i) {
+        perf_[i] = i<Opacity ? makeOption(perfId+i, labels[i]) :
+            CreateWindowExW(0, TRACKBAR_CLASSW, labels[i], WS_CHILD | WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
+                            0,0,0,0,hwnd_, reinterpret_cast<HMENU>(INT_PTR(perfId+i)), instance, nullptr);
+        if (!perf_[i]) return Fail(ErrorCode::IoError,L"Could not create Performance controls",GetLastError());
+    }
+    SendMessageW(perf_[Opacity], TBM_SETRANGE, FALSE, MAKELONG(1,40));
+    SendMessageW(perf_[Speed], TBM_SETRANGE, FALSE, MAKELONG(25,200));
+    SendMessageW(perf_[Size], TBM_SETRANGE, FALSE, MAKELONG(40,110));
+    setPerformance({});
     firstOption_ = makeOption(kCommandOptionFirst, L"Copy the map only");
     secondOption_ = makeOption(kCommandOptionSecond, L"Copy the map and save it in the project");
     if (firstOption_ == nullptr || secondOption_ == nullptr) {
@@ -174,7 +189,7 @@ void MainWindow::togglePreview()
 {
     previewVisible_ = !previewVisible_;
     updateLayout();
-    previewPane_.setVisible(previewVisible_);
+    previewPane_.setVisible(previewVisible_ && !settingsVisible_);
 }
 
 void MainWindow::setSettingsVisible(bool visible)
@@ -185,7 +200,7 @@ void MainWindow::setSettingsVisible(bool visible)
     settingsVisible_ = visible;
     styleSettingsButton();
     showCrawlerPage(false); // Settings always opens on the Tools list
-    ShowWindow(toolButton_, visible ? SW_SHOW : SW_HIDE);
+
     const HWND list = fileList_.handle();
     if (visible) {
         // A disabled list cannot take focus, so Delete, F2 or Enter never act on unseen files.
@@ -201,6 +216,7 @@ void MainWindow::setSettingsVisible(bool visible)
             SetFocus(list);
         }
     }
+    fileList_.syncAnimation();
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
@@ -212,7 +228,9 @@ void MainWindow::showTools()
 
 void MainWindow::showCrawlerPage(bool open)
 {
+    performancePage_ = false;
     crawlerPage_ = open;
+    refreshPerformance();
     SetWindowTextW(toolButton_, open ? L"Back to tools" : L"ProjectCrawler"); // also what screen readers say
     InvalidateRect(toolButton_, nullptr, TRUE);
     // The two pages share the same pair of owner-drawn choices.
@@ -235,14 +253,36 @@ void MainWindow::paintSettings(HDC dc, const RECT& page) const
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, theme_.text);
     RECT title{page.left + pad, page.top + pad, page.right - pad, page.bottom};
-    DrawTextW(dc, crawlerPage_ ? L"Settings  >  ProjectCrawler" : L"Settings", -1, &title,
+    DrawTextW(dc, performancePage_ ? L"Settings  >  Performance" : crawlerPage_ ? L"Settings  >  ProjectCrawler" : L"Settings", -1, &title,
               DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     SetTextColor(dc, theme_.textMuted);
     RECT section{title.left, page.top + MulDiv(56, dpi, kBaseDpi), title.right, page.bottom};
+    if (performancePage_) {
+        if (!performance_.pro) {
+            section.top = page.top + MulDiv(116,dpi,kBaseDpi);
+            DrawTextW(dc,L"Turn on Pro to use two folders side by side and customise visual effects.",-1,
+                      &section,DT_LEFT | DT_WORDBREAK);
+        } else if (performance_.enabled) {
+            const int values[] = {performance_.opacity,performance_.speed,performance_.size};
+            const wchar_t* names[] = {L"Opacity",L"Speed",L"Size"};
+            for (int i=0;i<3;++i) {
+                RECT r{};
+                GetWindowRect(perf_[Opacity+i], &r);
+                MapWindowPoints(nullptr,hwnd_,reinterpret_cast<POINT*>(&r),2);
+                r.right=r.left;
+                r.left=title.left;
+                const auto label=std::wstring(names[i])+L"   "+
+                    (i==1 && values[i]==100 ? std::wstring(L"Normal") : std::to_wstring(values[i])+L"%");
+                DrawTextW(dc,label.c_str(),-1,&r,DT_LEFT|DT_SINGLELINE|DT_VCENTER);
+            }
+        }
+        SelectObject(dc,oldFont);
+        return;
+    }
     DrawTextW(dc, crawlerPage_ ? L"WHEN THE SPIDER ICON IS CLICKED" : L"TOOLS", -1, &section,
               DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     if (!crawlerPage_) {
-        section.top = page.top + MulDiv(160, dpi, kBaseDpi);
+        section.top = page.top + MulDiv(212, dpi, kBaseDpi);
         DrawTextW(dc, L"SIDEBAR LAYOUT", -1, &section, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX);
     }
     SelectObject(dc, oldFont);
@@ -335,6 +375,7 @@ void MainWindow::notify(const std::wstring& message)
 void MainWindow::applyWindowChrome(const Theme& theme)
 {
     theme_ = theme;
+    stylePane();
     notification_.setTheme(theme);
     Theme navTheme = theme;
     navTheme.text = blend(theme.textMuted, theme.text, 24);
@@ -346,8 +387,11 @@ void MainWindow::applyWindowChrome(const Theme& theme)
     upButton_.setTheme(navTheme);
     styleSettingsButton();
     searchBox_.setTheme(theme);
-    commandBar_.setTheme(theme);
-    sidebar_.setTheme(theme);
+    Theme chrome=theme;
+    chrome.glass=performance_.pro && performance_.glass;
+    commandBar_.setTheme(chrome);
+    sidebar_.setTheme(chrome);
+    tabStrip_.setTheme(chrome);
     statusBar_.setTheme(theme);
     if (hwnd_ == nullptr) {
         return;
@@ -356,8 +400,13 @@ void MainWindow::applyWindowChrome(const Theme& theme)
     const BOOL dark = theme.isDark ? TRUE : FALSE;
     DwmSetWindowAttribute(hwnd_, kDwmImmersiveDarkMode, &dark, sizeof(dark));
     if (osBuildNumber() >= kMicaMinBuild) {
-        const int backdrop = kBackdropMica;
-        DwmSetWindowAttribute(hwnd_, kDwmSystemBackdropType, &backdrop, sizeof(backdrop));
+        const int backdrop = performance_.pro && performance_.glass ? 3 : kBackdropMica;
+        const bool supported=SUCCEEDED(DwmSetWindowAttribute(hwnd_,kDwmSystemBackdropType,&backdrop,sizeof(backdrop)));
+        acrylic_=false;
+        MARGINS margins{};
+        if(supported && chrome.glass)
+            margins.cyTopHeight=MulDiv(kTabStripHeight+kAddressRowHeight+1,GetDpiForWindow(hwnd_),96);
+        acrylic_=SUCCEEDED(DwmExtendFrameIntoClientArea(hwnd_,&margins)) && margins.cyTopHeight>0;
     }
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
@@ -411,7 +460,22 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_ERASEBKGND:
         paintBackground(reinterpret_cast<HDC>(wParam));
         return 1;
+    case WM_TIMER:
+        if (wParam==paneTimer) { finishPaneRead(); return 0; }
+        break;
+    case WM_CTLCOLORSTATIC:
+        for (int i=Opacity; i<=Size; ++i) {
+            if (perf_[i] && reinterpret_cast<HWND>(lParam)==perf_[i]) {
+                HDC dc=reinterpret_cast<HDC>(wParam);
+                SetBkColor(dc,theme_.bg);
+                SetDCBrushColor(dc,theme_.bg);
+                return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
+            }
+        }
+        break;
     case WM_CTLCOLOREDIT:
+        if (paneCreated_ && reinterpret_cast<HWND>(lParam)==rightAddress_.handle())
+            return reinterpret_cast<LRESULT>(rightAddress_.ctlColor(reinterpret_cast<HDC>(wParam)));
         if (reinterpret_cast<HWND>(lParam) == addressBar_.handle()) {
             if (const HBRUSH brush = addressBar_.ctlColor(reinterpret_cast<HDC>(wParam))) {
                 return reinterpret_cast<LRESULT>(brush);
@@ -423,7 +487,22 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
         popup.handled = true;
         return commandBar_.showMenu(popup.menu, popup.at);
     }
+    case WM_HSCROLL:
+        if (performancePage_ && performance_.pro && lParam) {
+            for (int i=Opacity;i<=Size;++i) if (reinterpret_cast<HWND>(lParam)==perf_[i]) {
+                const int value=int(SendMessageW(perf_[i],TBM_GETPOS,0,0));
+                (i==Opacity ? performance_.opacity : i==Speed ? performance_.speed : performance_.size)=value;
+                InvalidateRect(hwnd_,nullptr,TRUE);
+                if (LOWORD(wParam)!=TB_THUMBTRACK) {
+                    fileList_.setPerformance(performance_);
+                    if (onPerformanceChanged) onPerformanceChanged(performance_);
+                }
+                return 0;
+            }
+        }
+        break;
     case WM_SIZE:
+        fileList_.syncAnimation();
         if (wParam == SIZE_MINIMIZED) notification_.dismiss();
         else updateLayout();
         return 0;
@@ -436,6 +515,10 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
             return forwarded;
         }
         const auto* item = reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (item->CtlType==ODT_BUTTON && item->CtlID>=perfId && item->CtlID<perfId+ControlCount) {
+            drawPerformance(*item);
+            return TRUE;
+        }
         if (item->hwndItem == toolButton_) {
             drawToolButton(*item);
             return TRUE;
@@ -457,6 +540,15 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
     case WM_COMMAND: {
         const int id = LOWORD(wParam);
+        if (paneVisible_ && (id==paneUpId || id==paneRefreshId)) {
+            if (id==paneUpId) rightList_.onUp(); else refreshPane();
+            return 0;
+        }
+        if (settingsVisible_ && id>=perfId && id<perfId+Opacity && HIWORD(wParam)==BN_CLICKED
+            && reinterpret_cast<HWND>(lParam)==perf_[id-perfId]) {
+            changePerformance(id-perfId);
+            return 0;
+        }
         if (id == kCommandSidebar) {
             setSidebarCompact(!compact_);
             if (onSidebarModeChanged) onSidebarModeChanged(compact_);
@@ -501,6 +593,14 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     case WM_NOTIFY: {
         auto* header = reinterpret_cast<NMHDR*>(lParam);
         LRESULT result = 0;
+        if (header->code==NM_CUSTOMDRAW) {
+            for (int i=Opacity;i<=Size;++i) if (header->hwndFrom==perf_[i])
+                return drawSlider(*reinterpret_cast<NMCUSTOMDRAW*>(header));
+        }
+        if (paneCreated_ && header->hwndFrom==rightList_.handle()) {
+            if (header->code==NM_SETFOCUS) ListView_SetItemState(fileList_.handle(),-1,0,LVIS_SELECTED);
+            if (rightList_.handleNotify(header,result)) return result;
+        }
         if (header->hwndFrom == fileList_.handle() && fileList_.handleNotify(header, result)) {
             return result;
         }
@@ -517,6 +617,7 @@ LRESULT MainWindow::handleMessage(UINT message, WPARAM wParam, LPARAM lParam)
     }
     case WM_FC_THUMB_READY:
         fileList_.onThumbnailsReady();
+        if (paneCreated_) rightList_.onThumbnailsReady();
         return 0;
     case WM_FC_JOB_DONE:
     case WM_FC_PROGRESS:
@@ -553,6 +654,7 @@ void MainWindow::updateLayout()
     const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
     layout_ = computeLayout(client, previewVisible_, dpi, compact_);
 
+    layoutPane(layout_.listRect,dpi);
     HDWP batch = BeginDeferWindowPos(16);
     const auto place = [&batch](HWND child, const RECT& r) {
         if (batch != nullptr) {
@@ -584,12 +686,13 @@ void MainWindow::updateLayout()
     const LONG toolTop = layout_.listRect.top + MulDiv(84, dpi, kBaseDpi);
     place(toolButton_, RECT{toolLeft, toolTop, toolLeft + MulDiv(280, dpi, kBaseDpi),
                             toolTop + MulDiv(56, dpi, kBaseDpi)});
-    LONG optionTop = toolTop + MulDiv(crawlerPage_ ? 72 : 104, dpi, kBaseDpi);
+    LONG optionTop = toolTop + MulDiv(crawlerPage_ ? 72 : 156, dpi, kBaseDpi);
     for (const HWND option : {firstOption_, secondOption_}) {
         place(option, RECT{toolLeft, optionTop, toolLeft + MulDiv(crawlerPage_ ? 360 : 280, dpi, kBaseDpi),
                            optionTop + MulDiv(40, dpi, kBaseDpi)});
         optionTop += MulDiv(48, dpi, kBaseDpi);
     }
+    layoutPerformance(dpi,toolLeft,client.right-pad*2,layout_.listRect.top,layout_.listRect.bottom);
     place(fileList_.handle(), layout_.listRect);
     place(previewPane_.handle(), layout_.previewRect);
     place(statusBar_.handle(), layout_.statusBarRect);
@@ -613,11 +716,14 @@ void MainWindow::updateLayout()
 void MainWindow::applyDpi()
 {
     const int dpi = static_cast<int>(GetDpiForWindow(hwnd_));
+    for (int i=Opacity;i<=Size;++i)
+        SendMessageW(perf_[i],TBM_SETTHUMBLENGTH,MulDiv(20,dpi,96),0);
     updateFont();
     // After updateFont, so controls that own their fonts win.
     searchBox_.setDpi(dpi);
     commandBar_.setDpi(dpi);
     sidebar_.setDpi(dpi);
+    if(acrylic_) applyWindowChrome(theme_);
     statusBar_.setDpi(dpi);
 }
 
@@ -638,6 +744,7 @@ void MainWindow::paintBackground(HDC dc)
     const RECT& status = layout_.statusBarRect;
     fill(RECT{status.left, status.top - line, status.right, status.top}, theme_.border);
     const RECT& body = layout_.listRect;
+    if (paneVisible_) fill({body.right,body.top,paneRect_.left,body.bottom},theme_.border);
     if (!compact_) {
         fill(RECT{body.left - line, body.top, body.left, body.bottom}, theme_.border);
     }
@@ -651,7 +758,7 @@ void MainWindow::paintBackground(HDC dc)
         paintSettings(dc, page);
         ExcludeClipRect(dc, page.left, page.top, page.right, page.bottom);
     }
-    fill(layout_.addressRowRect, theme_.surface);
+    fill(layout_.addressRowRect, acrylic_ ? RGB(0,0,0) : theme_.surface);
     if (!compact_) fill(settingsStrip_, theme_.surface);
     fill(client, theme_.bg);
 }
@@ -673,6 +780,7 @@ void MainWindow::updateFont()
     for (const HWND control : controls) {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
+    if (paneCreated_) SendMessageW(rightAddress_.handle(),WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);
     if (font_ != nullptr) {
         DeleteObject(font_);
     }

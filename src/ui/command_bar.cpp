@@ -477,7 +477,8 @@ void CommandBar::paint(HDC dc) const
     GetClientRect(hwnd_, &client);
     auto* dcBrush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc, theme_.surface);
-    FillRect(dc, &client, dcBrush);
+    if(theme_.glass) frostSurface(dc,client,theme_);
+    else FillRect(dc, &client, dcBrush);
     SetBkMode(dc, TRANSPARENT);
 
     SetDCBrushColor(dc, theme_.border);
