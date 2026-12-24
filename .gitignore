@@ -1,7 +1,30 @@
+# Build directories
 build/
+build-*/
+out/
 .vs/
+
+# Compiled files
 *.obj
 *.pdb
 *.exe
+*.iobj
+*.ipdb
+*.ilk
 *.log
+
+# Generated project maps
 PROJECT_MAP.md
+FileCrawler_MAP*.md
+
+# Release outputs
+FileCrawler-Full/output/
+FileCrawler-Full/work/
+FileCrawler-Full/build.lock
+
+# Distribution archives
+/*.zip
+
+# Windows
+Thumbs.db
+Desktop.ini
