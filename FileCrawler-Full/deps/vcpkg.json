@@ -1,0 +1,1 @@
+{"name":"filecrawler-release","version-string":"1","dependencies":[{"name":"libarchive","features":["lzma","bzip2","zstd"]}]}
