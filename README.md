@@ -1,5 +1,7 @@
 # FileCrawler
 
+[![Download FileCrawler](https://img.shields.io/badge/Download-Windows%20x64-0078D4?style=for-the-badge&logo=windows)](https://github.com/vinayak0077/FileCrawler/releases/latest/download/FileCrawler-Windows-x64.zip)
+
 A lightweight Windows file manager built with C++20, Win32 and COM. Browse two folders side by side, preview files, manage archives and turn a source folder into a searchable Markdown map with **ProjectCrawler**.
 
 [Windows releases](https://github.com/vinayak0077/FileCrawler/releases) · [ProjectCrawler](#projectcrawler) · [Build from source](#build-from-source) · [Report a bug](https://github.com/vinayak0077/FileCrawler/issues)
